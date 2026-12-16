@@ -85,7 +85,7 @@ final class DuoSidebarViewController: UIViewController, UITableViewDataSource, U
             stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            stack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
         ])
     }
 

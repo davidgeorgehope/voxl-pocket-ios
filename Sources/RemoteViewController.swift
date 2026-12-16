@@ -30,6 +30,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// Points at the bottom hidden by the soft keyboard and key bar. The desktop may then be
     /// moved up by that much (pinch-pan), and is moved to keep the pointer in sight.
     private var covered: CGFloat = 0
+    private var keyboardUp = false
     private var laidOutSize = CGSize.zero
     private var resizeTimer: Timer?
     private var zoom: CGFloat = 1
@@ -171,6 +172,27 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         session.start()
         if let w = ExternalDisplay.window { externalDisplayDidConnect(w) }
         duoObserveLayout()
+        for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardWillHideNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
+                guard let self else { return }
+                self.keyboardUp = n.name == UIResponder.keyboardWillShowNotification
+                self.view.setNeedsLayout()
+                self.view.layoutIfNeeded()
+            })
+        }
+        // Simulator check: VOXL_SHOW_KEYBOARD=1 opens the soft keyboard after connecting.
+        if ProcessInfo.processInfo.environment["VOXL_SHOW_KEYBOARD"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                self?.keyInput.becomeFirstResponder()
+                self?.view.setNeedsLayout()
+            }
+        }
+    }
+
+    /// Portrait with the soft keyboard up: the desktop is fitted into, and pinned to the top of,
+    /// the space above the keyboard instead of being centred (half hidden behind the keyboard).
+    private var keyboardPortrait: Bool {
+        covered > 0 && view.bounds.height >= view.bounds.width && !ExternalDisplay.isActive
     }
 
     private var observers: [NSObjectProtocol] = []
@@ -294,7 +316,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let kb = keyInput.isFirstResponder ? max(0, view.bounds.height - kbGuide.frame.maxY) : 0
+        // kbGuide's bottom is pinned to the keyboard layout guide, which sits at the bottom
+        // safe area while the keyboard is down; only count the soft keyboard itself.
+        let kb = keyInput.isFirstResponder && keyboardUp ? max(0, view.bounds.height - kbGuide.frame.maxY) : 0
         // Only when the keyboard or window size changed: every layout pass would pull a
         // zoomed-in view back to the pointer and undo pinch and pan.
         let changed = kb != covered || view.bounds.size != laidOutSize
@@ -503,6 +527,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var fit: CGFloat {
         guard W > 0, H > 0 else { return 1 }
         let b = deskHost.bounds
+        if keyboardPortrait {
+            // Whole desktop inside the area above the keyboard.
+            return min(b.width / W, max(1, keyboardAreaHeight) / H)
+        }
         if DuoLayout.fillsArea(windowSize: DuoLayout.windowSize(of: view)), !ExternalDisplay.isActive {
             return max(b.width / W, b.height / H)
         }
@@ -510,6 +538,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         let exact = 1 / hostScale
         return exact <= stretch && stretch / exact < 1.25 ? exact : stretch
     }
+
+    /// Height of the view above the soft keyboard (and its key bar), below the top safe area.
+    private var keyboardAreaHeight: CGFloat { kbGuide.frame.maxY - view.safeAreaInsets.top }
 
     /// Desktop pixels per on-screen point of the surface that currently shows the desktop.
     private var deskPerPt: CGFloat { 1 / (fit * zoom) }
@@ -526,7 +557,21 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         let mx = max(0, (W * s - host.bounds.width) / 2), my = max(0, (H * s - host.bounds.height) / 2)
         let cover = ExternalDisplay.isActive ? 0 : covered
         offset.x = min(max(offset.x, -mx), mx)
-        offset.y = min(max(offset.y, min(-my, (host.bounds.height - H * s) / 2 - cover)), my)
+        // Shift that puts the desktop's top edge at the top safe area.
+        let topShift = view.safeAreaInsets.top + H * s / 2 - host.bounds.midY
+        if keyboardPortrait {
+            if H * s <= keyboardAreaHeight {
+                offset.y = topShift          // fits above the keyboard: pin to the top
+            } else {
+                // Zoomed in: keep it covering the area above the keyboard.
+                let top = view.safeAreaInsets.top, bottom = kbGuide.frame.maxY
+                let lo = bottom - H * s / 2 - host.bounds.midY   // desktop bottom at keyboard top
+                let hi = top - H * s / 2 + H * s - host.bounds.midY // desktop top at safe-area top
+                offset.y = min(max(offset.y, lo), hi)
+            }
+        } else {
+            offset.y = min(max(offset.y, min(-my, (host.bounds.height - H * s) / 2 - cover)), my)
+        }
         desk.transform = .identity
         desk.bounds = CGRect(x: 0, y: 0, width: W, height: H)
         desk.transform = CGAffineTransform(scaleX: s, y: s)
@@ -627,9 +672,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private func followCursor() {
         guard !ExternalDisplay.isActive, zoom > 1 || covered > 0, W > 0 else { return }
         let p = view.convert(cursor, from: desk), m: CGFloat = 40
-        let b = view.bounds, bottom = b.height - covered - m
+        let b = view.bounds, bottom = (keyboardPortrait ? kbGuide.frame.maxY : b.height - covered) - m
+        let topLimit = keyboardPortrait ? view.safeAreaInsets.top + m : m
         if p.x < m { offset.x += m - p.x } else if p.x > b.width - m { offset.x -= p.x - (b.width - m) }
-        if p.y < m { offset.y += m - p.y } else if p.y > bottom { offset.y -= p.y - bottom }
+        if p.y < topLimit { offset.y += topLimit - p.y } else if p.y > bottom { offset.y -= p.y - bottom }
         layoutDesk()
     }
 
