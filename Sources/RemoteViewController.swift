@@ -156,6 +156,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         observers = [
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.releaseAll()
+                self?.restoreKeyboardShapeNow()
                 self?.session.stop()
             },
             // Keys held when another app took focus never come up.
@@ -224,6 +225,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         navigationController?.interactivePopGestureRecognizer?.isEnabled = true
         stopRepeat()
         releaseAll()
+        restoreKeyboardShapeNow()
         if desk.superview !== view { desk.removeFromSuperview() }
         if ExternalDisplay.delegate === self { ExternalDisplay.delegate = nil }
         session.close()
@@ -325,6 +327,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         if (kb > 0) != (covered > 0) { zoom = 1; offset = .zero }   // keyboard toggled: start from the default scale
         covered = kb
         laidOutSize = view.bounds.size
+        updateKeyboardShape()
         if !ExternalDisplay.isActive {
             layoutDesk()
             if changed { followCursor() }
@@ -411,6 +414,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         for s in stripes { desk.layer.insertSublayer(s.layer, below: cursorLayer) }
         self.resizeScale = resizeScale
         lastSz = ""
+        // Reconnected while the keyboard is up: reshape again once the host is known.
+        if keyboardPortrait, canResizeHost, !kbShapeActive { scheduleKeyboardShape(true) }
         lastMove = ""
         cursor = CGPoint(x: min(cursor.x, W - 1), y: min(cursor.y, H - 1))
         attachDesk()
@@ -529,8 +534,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         guard W > 0, H > 0 else { return 1 }
         let b = deskHost.bounds
         if keyboardPortrait {
-            // Fill the whole height above the keyboard; the sides overflow and can be panned.
-            return max(1, keyboardAreaHeight) / H
+            // Whole desktop inside the area above the keyboard (aspect fit, never cropped).
+            // When the host supports resize it has been reshaped to this area, so this fills it.
+            return min(b.width / W, max(1, keyboardAreaHeight) / H)
         }
         if DuoLayout.fillsArea(windowSize: DuoLayout.windowSize(of: view)), !ExternalDisplay.isActive {
             return max(b.width / W, b.height / H)
@@ -542,11 +548,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
 
     /// Smallest zoom: 1 normally; with the keyboard up in portrait, down to the whole
     /// desktop fitting the width (aspect fit), so pinching back to fit still works.
-    private var minZoom: CGFloat {
-        guard keyboardPortrait, W > 0, H > 0 else { return 1 }
-        let widthFit = view.bounds.width / W
-        return min(1, widthFit / fit)
-    }
+    private var minZoom: CGFloat { 1 }
 
     /// Height of the view above the soft keyboard (and its key bar), below the top safe area.
     private var keyboardAreaHeight: CGFloat { kbGuide.frame.maxY - view.safeAreaInsets.top }
@@ -590,6 +592,88 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
                               y: ((host.bounds.midY + offset.y - half.height) * n).rounded() / n + half.height)
     }
 
+    // MARK: keyboard shape
+
+    /// Portrait with the soft keyboard up, on a host that can resize (--enable-resize):
+    /// reshape the remote desktop to the aspect of the area above the keyboard, so the
+    /// whole desktop shows there with no black band. Restored when the keyboard hides,
+    /// on disconnect and on background. Debounced so quick toggles don't thrash.
+    private var kbShapeActive = false
+    private var kbShapeWant: String?
+    private var kbShapeBefore: String?
+    private var kbShapeWasResized = false
+    private var kbShapeTimer: Timer?
+    private var kbPortraitLast = false
+
+    private var canResizeHost: Bool { resizeScale != nil && !(vdAvailable && useVirtual) && !ExternalDisplay.isActive }
+
+    private func updateKeyboardShape() {
+        let on = keyboardPortrait
+        if on != kbPortraitLast {
+            kbPortraitLast = on
+            if canResizeHost || kbShapeActive { scheduleKeyboardShape(on) }
+        } else if on, kbShapeActive, let want = keyboardShapeSize(), want != kbShapeWant {
+            // Area changed (rotation of the keyboard, split/full screen): follow it.
+            scheduleKeyboardShape(true)
+        }
+    }
+
+    private func scheduleKeyboardShape(_ on: Bool) {
+        kbShapeTimer?.invalidate()
+        kbShapeTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+            self?.applyKeyboardShape(on)
+        }
+    }
+
+    /// Pixel size with the area's aspect: about 1.25x points x screen scale, long side <= 1600,
+    /// both sides at least 480 (voxl's minimum is 640x480 on the short side for some hosts).
+    private func keyboardShapeSize() -> String? {
+        let wPt = deskHost.bounds.width, hPt = keyboardAreaHeight
+        guard wPt > 0, hPt > 0 else { return nil }
+        var w = wPt * nativeScale * 1.25, h = hPt * nativeScale * 1.25
+        let long = max(w, h)
+        if long > 1600 { w *= 1600 / long; h *= 1600 / long }
+        let short = min(w, h)
+        if short < 480 { w *= 480 / short; h *= 480 / short }
+        return "\(Int(w.rounded()) & ~1),\(Int(h.rounded()) & ~1)"
+    }
+
+    private func applyKeyboardShape(_ on: Bool) {
+        guard on == keyboardPortrait else { return }   // toggled again meanwhile
+        if on {
+            guard canResizeHost, let want = keyboardShapeSize() else { return }
+            if !kbShapeActive {
+                kbShapeBefore = "\(Int(W)),\(Int(H))"
+                kbShapeWasResized = resized.contains(display)
+            }
+            kbShapeActive = true
+            kbShapeWant = want
+            if want != lastSz, session.send("sz,\(want)") {
+                lastSz = want
+                resized.insert(display)
+            }
+        } else if kbShapeActive {
+            kbShapeActive = false
+            kbShapeWant = nil
+            if let before = kbShapeBefore, before != lastSz, session.send("sz,\(before)") { lastSz = before }
+            if !kbShapeWasResized { resized.remove(display) }
+            kbShapeBefore = nil
+            lastSz = ""
+            scheduleResize()
+        }
+    }
+
+    /// Immediate restore (leaving the session or backgrounding).
+    private func restoreKeyboardShapeNow() {
+        kbShapeTimer?.invalidate()
+        guard kbShapeActive else { return }
+        kbShapeActive = false
+        kbShapeWant = nil
+        if let before = kbShapeBefore { session.send("sz,\(before)") }
+        if !kbShapeWasResized { resized.remove(display) }
+        kbShapeBefore = nil
+    }
+
     private func scheduleResize() {
         guard resizeScale != nil || vdAvailable else { return }
         resizeTimer?.invalidate()
@@ -597,6 +681,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     }
 
     private func sendResize() {
+        if kbShapeActive {
+            if let want = kbShapeWant, want != lastSz, session.send("sz,\(want)") { lastSz = want }
+            return
+        }
         if vdAvailable && useVirtual {
             sendVirtualDisplay()
             return
@@ -809,10 +897,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
                              y: c.y - (anchor.y - H / 2) * s - view.bounds.midY)
             layoutDesk()
         default:
-            if pinching, keyboardPortrait, abs(zoom - minZoom) < 0.03 {
-                zoom = minZoom; offset.x = 0   // pinched out to width-fit: stay there
-                layoutDesk()
-            } else if pinching, zoom < 1.05 {
+            if pinching, zoom < 1.05 {
                 zoom = 1; offset.x = 0
                 if covered == 0 { offset.y = 0 }
                 layoutDesk()
