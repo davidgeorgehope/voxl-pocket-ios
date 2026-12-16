@@ -71,6 +71,13 @@ final class DuoSidebarViewController: UIViewController, UITableViewDataSource, U
         table.delegate = self
         table.backgroundColor = .clear
         table.register(UITableViewCell.self, forCellReuseIdentifier: "host")
+        let rc = UIRefreshControl()
+        rc.addTarget(self, action: #selector(pullRefresh), for: .valueChanged)
+        table.refreshControl = rc
+        NotificationCenter.default.addObserver(forName: NearbyDiscovery.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.table.refreshControl?.endRefreshing()
+            self?.reload()
+        }
 
         controls.axis = .vertical
         controls.spacing = 4
@@ -88,6 +95,13 @@ final class DuoSidebarViewController: UIViewController, UITableViewDataSource, U
             stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
         ])
     }
+
+    @objc private func pullRefresh() { NearbyDiscovery.shared.scan() }
+
+    private var nearby: [NearbyServer] {
+        NearbyDiscovery.shared.servers.filter { n in !hosts.contains(where: { $0.url == n.url }) }
+    }
+    private func isNearby(_ s: Int) -> Bool { !nearby.isEmpty && s == 0 }
 
     func reload() {
         hosts = Hosts.all
@@ -136,11 +150,26 @@ final class DuoSidebarViewController: UIViewController, UITableViewDataSource, U
         controls.addArrangedSubview(row("Hide Sidebar", "sidebar.left") { DuoLayout.sidebarShown = false })
     }
 
-    func tableView(_ t: UITableView, numberOfRowsInSection s: Int) -> Int { hosts.count }
-    func tableView(_ t: UITableView, titleForHeaderInSection s: Int) -> String? { "Computers" }
+    func numberOfSections(in t: UITableView) -> Int { nearby.isEmpty ? 1 : 2 }
+    func tableView(_ t: UITableView, numberOfRowsInSection s: Int) -> Int { isNearby(s) ? nearby.count : hosts.count }
+    func tableView(_ t: UITableView, titleForHeaderInSection s: Int) -> String? { isNearby(s) ? "Nearby" : "Computers" }
 
     func tableView(_ t: UITableView, cellForRowAt i: IndexPath) -> UITableViewCell {
         let cell = t.dequeueReusableCell(withIdentifier: "host", for: i)
+        if isNearby(i.section) {
+            let n = nearby[i.row]
+            var c = UIListContentConfiguration.subtitleCell()
+            c.text = n.ip
+            c.textProperties.numberOfLines = 1
+            c.secondaryText = n.label ?? "voxl · port 6901"
+            c.secondaryTextProperties.color = .secondaryLabel
+            c.image = UIImage(systemName: "wifi")
+            c.imageProperties.tintColor = .systemGreen
+            cell.contentConfiguration = c
+            cell.backgroundColor = .tertiarySystemBackground
+            cell.accessoryType = .none
+            return cell
+        }
         let h = hosts[i.row]
         var c = UIListContentConfiguration.subtitleCell()
         c.text = h.name
@@ -157,10 +186,12 @@ final class DuoSidebarViewController: UIViewController, UITableViewDataSource, U
 
     func tableView(_ t: UITableView, didSelectRowAt i: IndexPath) {
         t.deselectRow(at: i, animated: true)
+        if isNearby(i.section) { shell?.picker.addNearby(nearby[i.row]); return }
         shell?.picker.open(hosts[i.row])
     }
 
     func tableView(_ t: UITableView, trailingSwipeActionsConfigurationForRowAt i: IndexPath) -> UISwipeActionsConfiguration? {
+        guard !isNearby(i.section) else { return nil }
         let h = hosts[i.row]
         return UISwipeActionsConfiguration(actions: [UIContextualAction(style: .normal, title: "Settings") { [weak self] _, _, done in
             self?.shell?.showSettings(h); done(true)

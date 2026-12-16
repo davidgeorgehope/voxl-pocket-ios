@@ -209,6 +209,36 @@ final class HostPickerViewController: UITableViewController {
             UIApplication.shared.open(Hosts.privacyURL)
         })
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "host")
+        NearbyDiscovery.shared.start()
+        NotificationCenter.default.addObserver(forName: NearbyDiscovery.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.tableView.reloadData()
+            self?.refreshControl?.endRefreshing()
+        }
+        let rc = UIRefreshControl()
+        rc.addTarget(self, action: #selector(pullRefresh), for: .valueChanged)
+        refreshControl = rc
+        NearbyDiscovery.shared.scan()
+    }
+
+    @objc private func pullRefresh() { NearbyDiscovery.shared.scan() }
+
+    /// Nearby servers not already saved as hosts.
+    private var nearby: [NearbyServer] {
+        NearbyDiscovery.shared.servers.filter { n in !hosts.contains(where: { $0.url == n.url }) }
+    }
+    private var hasNearbySection: Bool { !nearby.isEmpty }
+    private func isNearby(_ s: Int) -> Bool { hasNearbySection && s == 0 }
+    private func hostIndex(_ i: IndexPath) -> Int { i.row }
+
+    /// Saves a discovered server as a normal host (asking for its password the first time).
+    func addNearby(_ n: NearbyServer) {
+        let host = Hosts.all.first(where: { $0.url == n.url }) ?? Host(name: n.label ?? n.ip, url: n.url)
+        if !Hosts.all.contains(where: { $0.url == n.url }) {
+            Hosts.all = Hosts.all + [host]
+        }
+        hosts = Hosts.all
+        tableView.reloadData()
+        select(host)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -218,7 +248,13 @@ final class HostPickerViewController: UITableViewController {
         tableView.reloadData()
     }
 
-    override func tableView(_ t: UITableView, numberOfRowsInSection s: Int) -> Int { hosts.count }
+    override func numberOfSections(in t: UITableView) -> Int { hasNearbySection ? 2 : 1 }
+
+    override func tableView(_ t: UITableView, titleForHeaderInSection s: Int) -> String? {
+        isNearby(s) ? "Nearby" : (hasNearbySection ? "Saved" : nil)
+    }
+
+    override func tableView(_ t: UITableView, numberOfRowsInSection s: Int) -> Int { isNearby(s) ? nearby.count : hosts.count }
 
     override func tableView(_ t: UITableView, titleForFooterInSection s: Int) -> String? {
         hosts.isEmpty ? "Tap + to add a computer running the voxl server." : nil
@@ -226,6 +262,18 @@ final class HostPickerViewController: UITableViewController {
 
     override func tableView(_ t: UITableView, cellForRowAt i: IndexPath) -> UITableViewCell {
         let cell = t.dequeueReusableCell(withIdentifier: "host", for: i)
+        if isNearby(i.section) {
+            let n = nearby[i.row]
+            var c = UIListContentConfiguration.subtitleCell()
+            c.text = n.ip
+            c.secondaryText = (n.label.map { "\($0) · " } ?? "") + "voxl on port 6901"
+            c.secondaryTextProperties.color = .secondaryLabel
+            c.image = UIImage(systemName: "wifi")
+            c.imageProperties.tintColor = .systemGreen
+            cell.contentConfiguration = c
+            cell.accessoryType = .none
+            return cell
+        }
         var c = UIListContentConfiguration.subtitleCell()
         let h = hosts[i.row]
         c.text = h.name
@@ -240,11 +288,13 @@ final class HostPickerViewController: UITableViewController {
     }
 
     override func tableView(_ t: UITableView, accessoryButtonTappedForRowWith i: IndexPath) {
+        guard !isNearby(i.section) else { return }
         navigationController?.pushViewController(HostSettingsViewController(host: hosts[i.row]), animated: true)
     }
 
     override func tableView(_ t: UITableView, didSelectRowAt i: IndexPath) {
         t.deselectRow(at: i, animated: true)
+        if isNearby(i.section) { addNearby(nearby[i.row]); return }
         select(hosts[i.row])
     }
 
@@ -276,6 +326,7 @@ final class HostPickerViewController: UITableViewController {
     }
 
     override func tableView(_ t: UITableView, trailingSwipeActionsConfigurationForRowAt i: IndexPath) -> UISwipeActionsConfiguration? {
+        guard !isNearby(i.section) else { return nil }
         let delete = UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, done in
             guard let self else { return done(false) }
             Hosts.setPassword(nil, for: self.hosts[i.row].url)

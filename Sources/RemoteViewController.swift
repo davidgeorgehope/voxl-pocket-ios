@@ -189,8 +189,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         }
     }
 
-    /// Portrait with the soft keyboard up: the desktop is fitted into, and pinned to the top of,
-    /// the space above the keyboard instead of being centred (half hidden behind the keyboard).
+    /// Portrait with the soft keyboard up: the desktop fills the height above the keyboard
+    /// (top of the view down to the key bar) instead of being centred with black bands.
     private var keyboardPortrait: Bool {
         covered > 0 && view.bounds.height >= view.bounds.width && !ExternalDisplay.isActive
     }
@@ -322,6 +322,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         // Only when the keyboard or window size changed: every layout pass would pull a
         // zoomed-in view back to the pointer and undo pinch and pan.
         let changed = kb != covered || view.bounds.size != laidOutSize
+        if (kb > 0) != (covered > 0) { zoom = 1; offset = .zero }   // keyboard toggled: start from the default scale
         covered = kb
         laidOutSize = view.bounds.size
         if !ExternalDisplay.isActive {
@@ -528,8 +529,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         guard W > 0, H > 0 else { return 1 }
         let b = deskHost.bounds
         if keyboardPortrait {
-            // Whole desktop inside the area above the keyboard.
-            return min(b.width / W, max(1, keyboardAreaHeight) / H)
+            // Fill the whole height above the keyboard; the sides overflow and can be panned.
+            return max(1, keyboardAreaHeight) / H
         }
         if DuoLayout.fillsArea(windowSize: DuoLayout.windowSize(of: view)), !ExternalDisplay.isActive {
             return max(b.width / W, b.height / H)
@@ -537,6 +538,14 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         let stretch = min(b.width / W, b.height / H)
         let exact = 1 / hostScale
         return exact <= stretch && stretch / exact < 1.25 ? exact : stretch
+    }
+
+    /// Smallest zoom: 1 normally; with the keyboard up in portrait, down to the whole
+    /// desktop fitting the width (aspect fit), so pinching back to fit still works.
+    private var minZoom: CGFloat {
+        guard keyboardPortrait, W > 0, H > 0 else { return 1 }
+        let widthFit = view.bounds.width / W
+        return min(1, widthFit / fit)
     }
 
     /// Height of the view above the soft keyboard (and its key bar), below the top safe area.
@@ -653,6 +662,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         placeCursor()
         let s = "m,\(Int(cursor.x.rounded())),\(Int(cursor.y.rounded()))"
         if s != lastMove { lastMove = s; session.send(s) }
+        // Keyboard up in portrait: the desktop is wider than the screen, so pan to keep
+        // the pointer (or the last touch point) in view.
+        if keyboardPortrait, !pinching { followCursor() }
     }
 
     private func button(_ b: Int, _ down: Bool) { session.send("b,\(b),\(down ? 1 : 0)") }
@@ -771,7 +783,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     @objc private func panned2(_ g: UIPanGestureRecognizer) {
         let t = g.translation(in: view)
         g.setTranslation(.zero, in: view)
-        if pinching, !ExternalDisplay.isActive {
+        if (pinching || keyboardPortrait), !ExternalDisplay.isActive {
             offset.x += t.x; offset.y += t.y
             layoutDesk()
         } else if g.state == .changed {
@@ -790,14 +802,17 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
                 pinching = true
             }
             let c = g.location(in: view), anchor = toDesk(c)
-            zoom = min(max(zoom * g.scale, 1), 5)
+            zoom = min(max(zoom * g.scale, minZoom), 5)
             g.scale = 1
             let s = fit * zoom
             offset = CGPoint(x: c.x - (anchor.x - W / 2) * s - view.bounds.midX,
                              y: c.y - (anchor.y - H / 2) * s - view.bounds.midY)
             layoutDesk()
         default:
-            if pinching, zoom < 1.05 {
+            if pinching, keyboardPortrait, abs(zoom - minZoom) < 0.03 {
+                zoom = minZoom; offset.x = 0   // pinched out to width-fit: stay there
+                layoutDesk()
+            } else if pinching, zoom < 1.05 {
                 zoom = 1; offset.x = 0
                 if covered == 0 { offset.y = 0 }
                 layoutDesk()
