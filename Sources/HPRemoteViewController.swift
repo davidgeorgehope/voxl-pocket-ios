@@ -133,6 +133,7 @@ final class HPRemoteViewController: UIViewController, UIGestureRecognizerDelegat
         ExternalDisplay.delegate = self
         if let w = ExternalDisplay.window { externalDisplayDidConnect(w) }
         startSession()
+        duoObserveLayout()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -150,6 +151,7 @@ final class HPRemoteViewController: UIViewController, UIGestureRecognizerDelegat
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         layoutDesk()
+        chrome.isHidden = DuoLayout.fullScreen
     }
 
     private func chromeButton(_ symbol: String) -> UIButton {
@@ -172,6 +174,9 @@ final class HPRemoteViewController: UIViewController, UIGestureRecognizerDelegat
     private var fit: CGFloat {
         guard W > 0, H > 0 else { return 1 }
         let b = deskHost.bounds
+        if DuoLayout.fillsArea(windowSize: DuoLayout.windowSize(of: view)), !ExternalDisplay.isActive {
+            return max(b.width / W, b.height / H)
+        }
         return min(b.width / W, b.height / H)
     }
     /// Screen points per canvas pixel right now.
@@ -783,5 +788,27 @@ private final class FakeHPDesktopView: UIView {
         c.setStrokeColor(UIColor.systemOrange.cgColor)
         c.setLineWidth(16)
         c.stroke(bounds.insetBy(dx: 8, dy: 8))
+    }
+}
+
+extension HPRemoteViewController: DuoRemoteControlling {
+    var duoHost: Host { host }
+    // ponytail: HP mode has no soft-keyboard path of its own; hardware keyboards still type.
+    func duoToggleKeyboard() { becomeFirstResponder() }
+    func duoChromeButtons() -> [UIButton] {
+        menuButton.accessibilityLabel = "High Performance options"
+        return [menuButton]
+    }
+}
+
+extension HPRemoteViewController {
+    func duoObserveLayout() {
+        NotificationCenter.default.addObserver(forName: DuoLayout.changed, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.chrome.isHidden = DuoLayout.fullScreen
+            self.zoom = 1; self.offset = .zero
+            self.view.setNeedsLayout()
+            self.layoutDesk()
+        }
     }
 }

@@ -125,6 +125,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         styleChrome(audioButton)
         updateAudioButton()
         let stack = UIStackView(arrangedSubviews: [backButton, displayButton, densityButton, shortcutButton, audioButton, kbButton, scrollButton, modeButton])
+        chromeStack = stack
+        sidebarButtons = [(displayButton, "Display"), (densityButton, "Text size"), (shortcutButton, "Command key"),
+                          (audioButton, "Audio"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
@@ -167,9 +170,12 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         session.delegate = self
         session.start()
         if let w = ExternalDisplay.window { externalDisplayDidConnect(w) }
+        duoObserveLayout()
     }
 
     private var observers: [NSObjectProtocol] = []
+    private var chromeStack: UIStackView?
+    private var sidebarButtons: [(UIButton, String)] = []
     deinit {
         stopRepeat()
         if ExternalDisplay.delegate === self { ExternalDisplay.delegate = nil }
@@ -299,6 +305,12 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
             if changed { followCursor() }
         }
         scheduleResize()
+        applyDuoChrome()
+    }
+
+    /// Full screen hides the floating toolbar so the desktop gets the whole area.
+    private func applyDuoChrome() {
+        chromeStack?.isHidden = DuoLayout.fullScreen
     }
 
     // MARK: chrome
@@ -491,6 +503,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var fit: CGFloat {
         guard W > 0, H > 0 else { return 1 }
         let b = deskHost.bounds
+        if DuoLayout.fillsArea(windowSize: DuoLayout.windowSize(of: view)), !ExternalDisplay.isActive {
+            return max(b.width / W, b.height / H)
+        }
         let stretch = min(b.width / W, b.height / H)
         let exact = 1 / hostScale
         return exact <= stretch && stretch / exact < 1.25 ? exact : stretch
@@ -1032,5 +1047,27 @@ final class KeyBarScroll: UIScrollView {
         super.layoutSubviews()
         bar.frame = CGRect(x: 0, y: 0, width: max(bounds.width, KeyBarScroll.minWidth), height: bounds.height)
         contentSize = bar.frame.size
+    }
+}
+
+extension RemoteViewController: DuoRemoteControlling {
+    var duoHost: Host { session.host }
+    func duoToggleKeyboard() { toggleKeyboard() }
+    /// Toolbar buttons the sidebar offers as rows (Keyboard has its own row).
+    func duoChromeButtons() -> [UIButton] {
+        sidebarButtons.filter { $0.1 != "Keyboard" }.map { b, name in
+            if b.accessibilityLabel == nil || b.accessibilityLabel == "" { b.accessibilityLabel = name }
+            if name == "Audio" || name == "Pointer mode" { b.accessibilityLabel = name }
+            return b
+        }
+    }
+
+    func duoObserveLayout() {
+        NotificationCenter.default.addObserver(forName: DuoLayout.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.applyDuoChrome()
+            self?.zoom = 1; self?.offset = .zero
+            self?.view.setNeedsLayout()
+            self?.layoutDesk()
+        }
     }
 }
