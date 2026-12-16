@@ -24,8 +24,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             w.makeKeyAndVisible(); window = w
             return
         }
-        let nav = UINavigationController(rootViewController: HostPickerViewController())
-        w.rootViewController = nav
+        let picker = HostPickerViewController()
+        let shell = DuoShellViewController(picker: picker)
+        let nav = shell.nav
+        w.rootViewController = shell
         w.makeKeyAndVisible()
         window = w
         // iOS 27+ (looked up at runtime): unique external-display content instead of a mirror.
@@ -201,7 +203,7 @@ final class HostPickerViewController: UITableViewController {
         super.viewDidLoad()
         title = "Voxl Pocket"
         navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .add, primaryAction: UIAction { [weak self] _ in
-            self?.edit(nil)
+            self?.addHost()
         })
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Privacy", primaryAction: UIAction { _ in
             UIApplication.shared.open(Hosts.privacyURL)
@@ -243,7 +245,20 @@ final class HostPickerViewController: UITableViewController {
 
     override func tableView(_ t: UITableView, didSelectRowAt i: IndexPath) {
         t.deselectRow(at: i, animated: true)
-        let host = hosts[i.row]
+        select(hosts[i.row])
+    }
+
+    /// Sidebar "+" on wide windows.
+    func addHost() { edit(nil) }
+
+    /// Opens a host from the sidebar, the same way a tap in this list does.
+    func open(_ host: Host) {
+        hosts = Hosts.all
+        if let top = navigationController?.topViewController as? DuoRemoteControlling, top.duoHost.url == host.url { return }
+        select(host)
+    }
+
+    private func select(_ host: Host) {
         if host.usesHP {
             if host.hpUsername.isEmpty {
                 navigationController?.pushViewController(HostSettingsViewController(
