@@ -2,7 +2,7 @@ import GameController
 import UIKit
 
 /// Full-screen remote desktop: video, cursor, touch/pointer/keyboard input.
-final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, ExternalDisplayDelegate {
+final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, ExternalDisplayDelegate, LaptopDeckDelegate {
     private let session: Session
     private let desk = UIView()            // bounds = desktop pixels, scaled by transform
     private let cursorLayer = CALayer()
@@ -19,6 +19,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// trackpad paired with the PC itself. Shown only when the host offers it.
     private let hostCursorButton = UIButton(type: .system)
     private var hostCursorOn = false
+    private let laptopButton = UIButton(type: .system)
+    private let foldObserver = FoldObserver()
+    private let laptopDeck = LaptopDeckView()
+    private var laptopSplit: LaptopMode.SplitGeometry = .inactive
     /// The host can make a virtual display of this screen's size (voxl --virtual-display).
     private var vdAvailable = false
     private var lastVd = ""
@@ -133,10 +137,18 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         styleChrome(hostCursorButton)
         hostCursorButton.isHidden = true
         updateHostCursorButton()
-        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, densityButton, shortcutButton, audioButton, hostCursorButton, kbButton, scrollButton, modeButton])
+        laptopButton.showsMenuAsPrimaryAction = true
+        styleChrome(laptopButton)
+        updateLaptopMenu()
+
+        laptopDeck.delegate = self
+        laptopDeck.isHidden = true
+        view.addSubview(laptopDeck)
+
+        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, densityButton, shortcutButton, audioButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
         chromeStack = stack
         sidebarButtons = [(displayButton, "Display"), (densityButton, "Text size"), (shortcutButton, "Command key"),
-                          (audioButton, "Audio"), (hostCursorButton, "PC cursor"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
+                          (audioButton, "Audio"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
@@ -159,6 +171,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         setupGestures()
         view.addInteraction(UIPointerInteraction(delegate: self))
         setupMouse()
+        foldObserver.attach(to: view) { [weak self] in
+            self?.view.setNeedsLayout()
+        }
 
         let nc = NotificationCenter.default
         observers = [
@@ -181,6 +196,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         session.start()
         if let w = ExternalDisplay.window { externalDisplayDidConnect(w) }
         duoObserveLayout()
+        observers.append(NotificationCenter.default.addObserver(forName: LaptopMode.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.updateLaptopMenu()
+            self?.view.setNeedsLayout()
+        })
         for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardWillHideNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
                 guard let self else { return }
@@ -201,7 +220,27 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// Portrait with the soft keyboard up: the desktop fills the height above the keyboard
     /// (top of the view down to the key bar) instead of being centred with black bands.
     private var keyboardPortrait: Bool {
-        covered > 0 && view.bounds.height >= view.bounds.width && !ExternalDisplay.isActive
+        !laptopActive && covered > 0 && view.bounds.height >= view.bounds.width && !ExternalDisplay.isActive
+    }
+
+    /// Half-folded (or manually forced) laptop mode: desktop on the top half, custom deck below.
+    private var laptopActive: Bool {
+        laptopSplit.active && !ExternalDisplay.isActive
+    }
+
+    /// Either laptop mode or portrait soft keyboard: desktop occupies the upper area.
+    private var splitTopMode: Bool {
+        laptopActive || keyboardPortrait
+    }
+
+    /// Bottom Y coordinate of the upper desktop area.
+    private var splitTopBottomY: CGFloat {
+        laptopActive ? laptopSplit.topHeight : kbGuide.frame.maxY
+    }
+
+    /// Usable height of the upper desktop area below the top safe area.
+    private var splitTopHeight: CGFloat {
+        max(1, splitTopBottomY - view.safeAreaInsets.top)
     }
 
     private var observers: [NSObjectProtocol] = []
@@ -232,6 +271,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         super.viewWillDisappear(animated)
         navigationController?.interactivePopGestureRecognizer?.isEnabled = true
         stopRepeat()
+        laptopDeck.resetState()
+        LaptopMode.isSessionActive = false
         releaseAll()
         restoreKeyboardShapeNow()
         if desk.superview !== view { desk.removeFromSuperview() }
@@ -302,6 +343,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
             UIAction(title: s.title, state: s == style ? .on : .off) { [weak self] _ in
                 self?.shortcutStyle = s
                 self?.updateShortcutMenu()
+                if let self { self.laptopDeck.updateHostOS(windowsStyle: self.cmdAsCtrl) }
             }
         })
     }
@@ -326,13 +368,16 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        let prevSplit = laptopSplit
+        updateLaptopSplit()
+        let splitChanged = laptopSplit != prevSplit
         // kbGuide's bottom is pinned to the keyboard layout guide, which sits at the bottom
         // safe area while the keyboard is down; only count the soft keyboard itself.
-        let kb = keyInput.isFirstResponder && keyboardUp ? max(0, view.bounds.height - kbGuide.frame.maxY) : 0
-        // Only when the keyboard or window size changed: every layout pass would pull a
+        let kb = !laptopActive && keyInput.isFirstResponder && keyboardUp ? max(0, view.bounds.height - kbGuide.frame.maxY) : 0
+        // Only when the keyboard, laptop split, or window size changed: every layout pass would pull a
         // zoomed-in view back to the pointer and undo pinch and pan.
-        let changed = kb != covered || view.bounds.size != laidOutSize
-        if (kb > 0) != (covered > 0) { zoom = 1; offset = .zero }   // keyboard toggled: start from the default scale
+        let changed = kb != covered || view.bounds.size != laidOutSize || splitChanged
+        if (kb > 0) != (covered > 0) || (laptopSplit.active != prevSplit.active) { zoom = 1; offset = .zero }
         covered = kb
         laidOutSize = view.bounds.size
         updateKeyboardShape()
@@ -344,9 +389,44 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         applyDuoChrome()
     }
 
+    private func updateLaptopSplit() {
+        let wasActive = laptopActive
+        let divs = foldObserver.divisions(in: view)
+        laptopSplit = LaptopMode.resolve(
+            preference: LaptopMode.preference,
+            viewSize: view.bounds.size,
+            divisions: divs,
+            hinge: foldObserver.hingeState
+        )
+        let nowActive = laptopActive
+        if nowActive != wasActive {
+            if nowActive {
+                if keyInput.isFirstResponder {
+                    keyInput.resignFirstResponder()
+                    becomeFirstResponder()
+                }
+            } else {
+                laptopDeck.resetState()
+            }
+            LaptopMode.isSessionActive = nowActive
+            updateLaptopMenu()
+        }
+        laptopDeck.isHidden = !nowActive
+        if nowActive {
+            laptopDeck.frame = CGRect(
+                x: 0,
+                y: laptopSplit.bottomTop,
+                width: view.bounds.width,
+                height: max(0, view.bounds.height - laptopSplit.bottomTop)
+            )
+            view.bringSubviewToFront(laptopDeck)
+            if let stack = chromeStack { view.bringSubviewToFront(stack) }
+        }
+    }
+
     /// Full screen hides the floating toolbar so the desktop gets the whole area.
     private func applyDuoChrome() {
-        chromeStack?.isHidden = DuoLayout.fullScreen
+        chromeStack?.isHidden = DuoLayout.fullScreen && !laptopActive
     }
 
     // MARK: chrome
@@ -423,7 +503,23 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         updateHostCursorButton()
     }
 
+    private func updateLaptopMenu() {
+        let pref = LaptopMode.preference
+        laptopButton.setImage(UIImage(systemName: "laptopcomputer"), for: .normal)
+        laptopButton.tintColor = laptopActive ? .systemBlue : .white
+        laptopButton.accessibilityLabel = "Laptop mode"
+        laptopButton.accessibilityValue = laptopActive ? "On (\(pref.title))" : pref.title
+        laptopButton.menu = UIMenu(title: "Laptop mode", children: LaptopMode.Preference.allCases.map { p in
+            UIAction(title: p.title, state: p == pref ? .on : .off) { [weak self] _ in
+                LaptopMode.preference = p
+                self?.updateLaptopMenu()
+                self?.view.setNeedsLayout()
+            }
+        })
+    }
+
     @objc private func toggleKeyboard() {
+        if laptopActive { return }
         if keyInput.isFirstResponder { keyInput.resignFirstResponder(); becomeFirstResponder() }
         else { keyInput.becomeFirstResponder() }
         view.setNeedsLayout() // covered depends on which responder is first
@@ -438,13 +534,14 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         self.display = display
         self.hostOS = os
         updateShortcutMenu()
+        laptopDeck.updateHostOS(windowsStyle: cmdAsCtrl)
         if ownSize[display] == nil { ownSize[display] = "\(width),\(height)" } // first hello: before we resized it
         W = CGFloat(width); H = CGFloat(height)
         for s in stripes { desk.layer.insertSublayer(s.layer, below: cursorLayer) }
         self.resizeScale = resizeScale
         lastSz = ""
-        // Reconnected while the keyboard is up: reshape again once the host is known.
-        if keyboardPortrait, canResizeHost, !kbShapeActive { scheduleKeyboardShape(true) }
+        // Reconnected while the keyboard or laptop split is up: reshape again once the host is known.
+        if splitTopMode, canResizeHost, !kbShapeActive { scheduleKeyboardShape(true) }
         if kbShapeActive { refineKeyboardShape() }
         lastMove = ""
         cursor = CGPoint(x: min(cursor.x, W - 1), y: min(cursor.y, H - 1))
@@ -473,8 +570,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
             guard let px = ExternalDisplay.nativePixels() else { return }
             key = "\(px.0),\(px.1),\(px.0 > 2560 ? 2 : 1)"
         } else {
-            guard view.bounds.width > 0, view.bounds.height > 0 else { return }
-            let px = InputMap.nativePixels(widthPoints: view.bounds.width, heightPoints: view.bounds.height, scale: nativeScale)
+            let vh = laptopActive ? splitTopHeight : view.bounds.height
+            guard view.bounds.width > 0, vh > 0 else { return }
+            let px = InputMap.nativePixels(widthPoints: view.bounds.width, heightPoints: vh, scale: nativeScale)
             key = "\(px.0),\(px.1),2"
         }
         guard key != lastVd else { return }
@@ -563,10 +661,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var fit: CGFloat {
         guard W > 0, H > 0 else { return 1 }
         let b = deskHost.bounds
-        if keyboardPortrait {
-            // Whole desktop inside the area above the keyboard (aspect fit, never cropped).
+        if splitTopMode {
+            // Whole desktop inside the top area (above keyboard or fold; aspect fit, never cropped).
             // When the host supports resize it has been reshaped to this area, so this fills it.
-            return min(b.width / W, max(1, keyboardAreaHeight) / H)
+            return min(b.width / W, max(1, splitTopHeight) / H)
         }
         if DuoLayout.fillsArea(windowSize: DuoLayout.windowSize(of: view)), !ExternalDisplay.isActive {
             return max(b.width / W, b.height / H)
@@ -600,13 +698,13 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         offset.x = min(max(offset.x, -mx), mx)
         // Shift that puts the desktop's top edge at the top safe area.
         let topShift = view.safeAreaInsets.top + H * s / 2 - host.bounds.midY
-        if keyboardPortrait {
-            if H * s <= keyboardAreaHeight {
-                offset.y = topShift          // fits above the keyboard: pin to the top
+        if splitTopMode {
+            if H * s <= splitTopHeight {
+                offset.y = topShift          // fits in the top half: pin to the top
             } else {
-                // Zoomed in: keep it covering the area above the keyboard.
-                let top = view.safeAreaInsets.top, bottom = kbGuide.frame.maxY
-                let lo = bottom - H * s / 2 - host.bounds.midY   // desktop bottom at keyboard top
+                // Zoomed in: keep it covering the top area.
+                let top = view.safeAreaInsets.top, bottom = splitTopBottomY
+                let lo = bottom - H * s / 2 - host.bounds.midY   // desktop bottom at split line
                 let hi = top - H * s / 2 + H * s - host.bounds.midY // desktop top at safe-area top
                 offset.y = min(max(offset.y, lo), hi)
             }
@@ -640,7 +738,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var canResizeHost: Bool { resizeScale != nil && !(vdAvailable && useVirtual) && !ExternalDisplay.isActive }
 
     private func updateKeyboardShape() {
-        let on = keyboardPortrait
+        let on = splitTopMode
         if on != kbPortraitLast {
             kbPortraitLast = on
             if canResizeHost || kbShapeActive { scheduleKeyboardShape(on) }
@@ -660,7 +758,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// Pixel size with the area's aspect: about 1.25x points x screen scale, long side <= 1600,
     /// both sides at least 480 (voxl's minimum is 640x480 on the short side for some hosts).
     private func keyboardShapeSize() -> String? {
-        let wPt = deskHost.bounds.width, hPt = keyboardAreaHeight
+        let wPt = deskHost.bounds.width, hPt = splitTopHeight
         guard wPt > 0, hPt > 0 else { return nil }
         var w = wPt * nativeScale * 1.25, h = hPt * nativeScale * 1.25
         let long = max(w, h)
@@ -671,7 +769,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     }
 
     private func applyKeyboardShape(_ on: Bool) {
-        guard on == keyboardPortrait else { return }   // toggled again meanwhile
+        guard on == splitTopMode else { return }   // toggled again meanwhile
         if on {
             guard canResizeHost, let want = keyboardShapeSize() else { return }
             if !kbShapeActive {
@@ -712,8 +810,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     }
 
     private func refineKeyboardShape() {
-        guard keyboardPortrait, W > 0, H > 0 else { return }
-        let aw = deskHost.bounds.width, ah = keyboardAreaHeight
+        guard splitTopMode, W > 0, H > 0 else { return }
+        let aw = deskHost.bounds.width, ah = splitTopHeight
         guard aw > 0, ah > 0 else { return }
         let target = aw / ah
         let cur = (w: Int(W), h: Int(H))
@@ -840,7 +938,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         if s != lastMove { lastMove = s; session.send(s) }
         // Keyboard up in portrait: the desktop is wider than the screen, so pan to keep
         // the pointer (or the last touch point) in view.
-        if keyboardPortrait, !pinching { followCursor() }
+        if splitTopMode, !pinching { followCursor() }
     }
 
     private func button(_ b: Int, _ down: Bool) { session.send("b,\(b),\(down ? 1 : 0)") }
@@ -860,8 +958,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private func followCursor() {
         guard !ExternalDisplay.isActive, zoom > 1 || covered > 0, W > 0 else { return }
         let p = view.convert(cursor, from: desk), m: CGFloat = 40
-        let b = view.bounds, bottom = (keyboardPortrait ? kbGuide.frame.maxY : b.height - covered) - m
-        let topLimit = keyboardPortrait ? view.safeAreaInsets.top + m : m
+        let b = view.bounds, bottom = (splitTopMode ? splitTopBottomY : b.height - covered) - m
+        let topLimit = splitTopMode ? view.safeAreaInsets.top + m : m
         if p.x < m { offset.x += m - p.x } else if p.x > b.width - m { offset.x -= p.x - (b.width - m) }
         if p.y < topLimit { offset.y += topLimit - p.y } else if p.y > bottom { offset.y -= p.y - bottom }
         layoutDesk()
@@ -896,6 +994,11 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         view.addGestureRecognizer(wheel)
 
         view.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hovered)))
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if laptopActive, let v = touch.view, v.isDescendant(of: laptopDeck) { return false }
+        return true
     }
 
     func gestureRecognizer(_ a: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool {
@@ -959,7 +1062,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     @objc private func panned2(_ g: UIPanGestureRecognizer) {
         let t = g.translation(in: view)
         g.setTranslation(.zero, in: view)
-        if (pinching || keyboardPortrait), !ExternalDisplay.isActive {
+        if (pinching || keyboardPortrait || (laptopActive && zoom > 1)), !ExternalDisplay.isActive {
             offset.x += t.x; offset.y += t.y
             layoutDesk()
         } else if g.state == .changed {
@@ -1303,5 +1406,34 @@ extension RemoteViewController: DuoRemoteControlling {
             self?.view.setNeedsLayout()
             self?.layoutDesk()
         }
+    }
+}
+
+
+extension RemoteViewController {
+    func laptopDeckKeyTap(modifiers: [Int], keysym: Int) {
+        modifiers.forEach { key($0, true) }
+        key(keysym, true); key(keysym, false)
+        modifiers.reversed().forEach { key($0, false) }
+    }
+
+    func laptopDeckTrackpadMove(_ delta: CGPoint) {
+        relative(delta)
+    }
+
+    func laptopDeckTrackpadClick(button: Int) {
+        click(button)
+    }
+
+    func laptopDeckTrackpadButton(_ button: Int, down: Bool) {
+        self.button(button, down)
+    }
+
+    func laptopDeckTrackpadScroll(_ delta: CGPoint) {
+        scroll(delta)
+    }
+
+    func laptopDeckTrackpadScrollEnd() {
+        scrollAcc = .zero
     }
 }

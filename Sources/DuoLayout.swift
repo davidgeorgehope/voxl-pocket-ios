@@ -31,6 +31,7 @@ enum DuoLayout {
 
     /// The desktop fills its area in full screen, and in the split layout (sidebar showing).
     static func fillsArea(windowSize: CGSize?) -> Bool {
+        if LaptopMode.isSessionActive { return false }
         if fullScreen { return true }
         guard let s = windowSize else { return false }
         return isWide(s) && sidebarShown
@@ -257,6 +258,9 @@ final class DuoShellViewController: UIViewController {
         observers.append(nc.addObserver(forName: DuoLayout.changed, object: nil, queue: .main) { [weak self] _ in
             self?.applyLayout()
         })
+        observers.append(nc.addObserver(forName: LaptopMode.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.applyLayout()
+        })
     }
 
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
@@ -271,11 +275,12 @@ final class DuoShellViewController: UIViewController {
     /// Split on wide windows unless full screen or the sidebar was hidden; phone layout otherwise.
     func applyLayout() {
         let wide = DuoLayout.isWide(view.bounds.size)
-        let split = wide && DuoLayout.sidebarShown && !DuoLayout.fullScreen
+        let laptop = LaptopMode.isSessionActive
+        let split = wide && DuoLayout.sidebarShown && !DuoLayout.fullScreen && !laptop
         sidebar.view.isHidden = !split
         let lead = split ? DuoLayout.sidebarWidth : 0
         if navLeading.constant != lead { navLeading.constant = lead }
-        let state = "\(wide) \(split) \(DuoLayout.fullScreen) \(DuoLayout.sidebarShown) \(nav.viewControllers.count) \(String(describing: type(of: nav.topViewController!)))"
+        let state = "\(wide) \(split) \(laptop) \(DuoLayout.fullScreen) \(DuoLayout.sidebarShown) \(nav.viewControllers.count) \(String(describing: type(of: nav.topViewController!)))"
         guard state != lastState else { return }
         lastState = state
         if split { sidebar.reload() }
@@ -300,6 +305,10 @@ final class DuoShellViewController: UIViewController {
 
     private func rebuildOverlay(wide: Bool, split: Bool) {
         overlay.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if LaptopMode.isSessionActive {
+            overlay.isHidden = true
+            return
+        }
         let inSession = nav.topViewController is DuoRemoteControlling
         if DuoLayout.fullScreen {
             overlay.addArrangedSubview(overlayButton("arrow.down.right.and.arrow.up.left", "Exit Full Screen") {
