@@ -416,6 +416,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         lastSz = ""
         // Reconnected while the keyboard is up: reshape again once the host is known.
         if keyboardPortrait, canResizeHost, !kbShapeActive { scheduleKeyboardShape(true) }
+        if kbShapeActive { refineKeyboardShape() }
         lastMove = ""
         cursor = CGPoint(x: min(cursor.x, W - 1), y: min(cursor.y, H - 1))
         attachDesk()
@@ -600,6 +601,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// on disconnect and on background. Debounced so quick toggles don't thrash.
     private var kbShapeActive = false
     private var kbShapeWant: String?
+    /// The unrefined request for the current keyboard area; a refinement changes kbShapeWant only.
+    private var kbShapeBase: String?
     private var kbShapeBefore: String?
     private var kbShapeWasResized = false
     private var kbShapeTimer: Timer?
@@ -612,7 +615,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         if on != kbPortraitLast {
             kbPortraitLast = on
             if canResizeHost || kbShapeActive { scheduleKeyboardShape(on) }
-        } else if on, kbShapeActive, let want = keyboardShapeSize(), want != kbShapeWant {
+        } else if on, kbShapeActive, let want = keyboardShapeSize(), want != kbShapeBase {
             // Area changed (rotation of the keyboard, split/full screen): follow it.
             scheduleKeyboardShape(true)
         }
@@ -643,11 +646,13 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         if on {
             guard canResizeHost, let want = keyboardShapeSize() else { return }
             if !kbShapeActive {
+                kbShapeTries = 0; kbShapeBest = nil; kbShapePendingRefine = false
                 kbShapeBefore = "\(Int(W)),\(Int(H))"
                 kbShapeWasResized = resized.contains(display)
             }
             kbShapeActive = true
             kbShapeWant = want
+            kbShapeBase = want
             if want != lastSz, session.send("sz,\(want)") {
                 lastSz = want
                 resized.insert(display)
@@ -661,6 +666,60 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
             lastSz = ""
             scheduleResize()
         }
+    }
+
+    /// Windows and Mac hosts snap a request to the largest mode that fits inside it, and
+    /// the mode list is not sent to the client. If the mode we got still letterboxes,
+    /// tighten the request on the side that limits the fit so the host must pick a mode
+    /// closer to the area's aspect. Keep the new mode only if its aspect is closer;
+    /// otherwise go back to the previous one. At most two extra tries per keyboard opening.
+    private var kbShapeTries = 0
+    private var kbShapeBest: (w: Int, h: Int)?
+    private var kbShapePendingRefine = false
+
+    private func aspectDistance(_ w: CGFloat, _ h: CGFloat, _ target: CGFloat) -> CGFloat {
+        guard w > 0, h > 0, target > 0 else { return .infinity }
+        return abs(log((w / h) / target))
+    }
+
+    private func refineKeyboardShape() {
+        guard keyboardPortrait, W > 0, H > 0 else { return }
+        let aw = deskHost.bounds.width, ah = keyboardAreaHeight
+        guard aw > 0, ah > 0 else { return }
+        let target = aw / ah
+        let cur = (w: Int(W), h: Int(H))
+        let dCur = aspectDistance(W, H, target)
+        if kbShapePendingRefine, let best = kbShapeBest {
+            kbShapePendingRefine = false
+            if dCur >= aspectDistance(CGFloat(best.w), CGFloat(best.h), target) - 0.005 {
+                // Not closer: return to the best mode so far and stop.
+                let back = "\(best.w),\(best.h)"
+                kbShapeWant = back
+                if back != "\(cur.w),\(cur.h)", session.send("sz,\(back)") { lastSz = back }
+                kbShapeTries = 99
+                return
+            }
+        }
+        kbShapeBest = cur
+        // Within ~3% of the target aspect the remaining band is under ~3% of the area: stop.
+        guard dCur > 0.03, kbShapeTries < 2 else { return }
+        let fitted = min(aw / W, ah / H)
+        let coversW = W * fitted >= aw - 1, coversH = H * fitted >= ah - 1
+        if coversW && coversH { return }
+        let req: String
+        if !coversH {
+            // Black above/below: ask for a shorter desktop.
+            // Cap the width at the current one so a wider, shorter mode can't win on area.
+            req = "\(cur.w),\(cur.h - 1)"
+        } else {
+            // Black on the sides: ask for a narrower desktop.
+            // Cap the height at the current one so a taller, narrower mode can't win on area.
+            req = "\(cur.w - 1),\(cur.h)"
+        }
+        kbShapeTries += 1
+        kbShapePendingRefine = true
+        kbShapeWant = req
+        if session.send("sz,\(req)") { lastSz = req }
     }
 
     /// Immediate restore (leaving the session or backgrounding).
