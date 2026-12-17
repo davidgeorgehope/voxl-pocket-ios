@@ -15,6 +15,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private let densityButton = UIButton(type: .system)
     private let shortcutButton = UIButton(type: .system)
     private let audioButton = UIButton(type: .system)
+    /// Host cursor: the host draws its own cursor into the video ("hc,1"), for a mouse or
+    /// trackpad paired with the PC itself. Shown only when the host offers it.
+    private let hostCursorButton = UIButton(type: .system)
+    private var hostCursorOn = false
     /// The host can make a virtual display of this screen's size (voxl --virtual-display).
     private var vdAvailable = false
     private var lastVd = ""
@@ -125,10 +129,14 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         audioButton.addTarget(self, action: #selector(toggleAudio), for: .touchUpInside)
         styleChrome(audioButton)
         updateAudioButton()
-        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, densityButton, shortcutButton, audioButton, kbButton, scrollButton, modeButton])
+        hostCursorButton.addTarget(self, action: #selector(toggleHostCursor), for: .touchUpInside)
+        styleChrome(hostCursorButton)
+        hostCursorButton.isHidden = true
+        updateHostCursorButton()
+        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, densityButton, shortcutButton, audioButton, hostCursorButton, kbButton, scrollButton, modeButton])
         chromeStack = stack
         sidebarButtons = [(displayButton, "Display"), (densityButton, "Text size"), (shortcutButton, "Command key"),
-                          (audioButton, "Audio"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
+                          (audioButton, "Audio"), (hostCursorButton, "PC cursor"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
@@ -393,6 +401,27 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     }
 
     @objc private func toggleAudio() { session.audioOn.toggle(); updateAudioButton() }
+
+    /// Lit while the host draws its own cursor into the video; our cursor is then
+    /// transparent (the host sends a blank one), so only the PC's shows.
+    private func updateHostCursorButton() {
+        hostCursorButton.setImage(UIImage(systemName: hostCursorOn ? "cursorarrow.rays" : "cursorarrow"), for: .normal)
+        hostCursorButton.backgroundColor = hostCursorOn ? UIColor.systemBlue.withAlphaComponent(0.85) : UIColor(white: 0, alpha: 0.45)
+        hostCursorButton.accessibilityLabel = hostCursorOn ? "PC cursor on" : "PC cursor off"
+        hostCursorButton.accessibilityHint = "Shows the cursor of a mouse or trackpad connected to the PC"
+    }
+
+    @objc private func toggleHostCursor() {
+        let on = !hostCursorOn
+        // The host confirms with a hostCursor message; show the change right away.
+        if session.send(on ? "hc,1" : "hc,0") { hostCursorOn = on; updateHostCursorButton() }
+    }
+
+    func sessionHostCursor(available: Bool, on: Bool) {
+        hostCursorButton.isHidden = !available
+        hostCursorOn = available && on
+        updateHostCursorButton()
+    }
 
     @objc private func toggleKeyboard() {
         if keyInput.isFirstResponder { keyInput.resignFirstResponder(); becomeFirstResponder() }

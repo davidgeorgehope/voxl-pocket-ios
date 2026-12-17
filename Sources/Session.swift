@@ -145,6 +145,9 @@ protocol SessionDelegate: AnyObject {
     /// The host can put up a virtual display of our size (`vd`), and whether it shows one now.
     func sessionVirtualDisplay(available: Bool, active: Bool)
     func sessionCursor(_ image: CGImage?, hotspot: CGPoint)
+    /// The host can draw its own cursor into the video (a mouse on the PC itself), and
+    /// whether it does now. Hosts without the feature leave it unavailable.
+    func sessionHostCursor(available: Bool, on: Bool)
     func sessionState(_ text: String?)
     /// The host refused the saved password, which is now forgotten.
     func sessionAuthFailed()
@@ -338,7 +341,10 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
                                    displays: j["displays"] as? Int ?? 1, display: j["display"] as? Int ?? 0,
                                    os: j["os"] as? String)
             delegate?.sessionVirtualDisplay(available: j["vd"] as? Bool ?? false, active: j["virtual"] as? Bool ?? false)
+            delegate?.sessionHostCursor(available: j["hostCursor"] is Bool, on: j["hostCursor"] as? Bool ?? false)
             sendPasteboard() // anything copied on the iPad while disconnected
+        case "hostCursor":
+            delegate?.sessionHostCursor(available: true, on: j["on"] as? Bool ?? false)
         case "codec":
             codec = j["c"] as? String ?? "h264"
             stripes.forEach { $0.codec = codec }
