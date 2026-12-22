@@ -154,6 +154,10 @@ protocol SessionDelegate: AnyObject {
     func sessionFillPassword(available: Bool)
     /// The host supports Mac -> iPhone system audio (`hello.audio`).
     func sessionAudioCapability(available: Bool, codec: String, rate: Int, channels: Int)
+    /// The host supports iPhone -> Mac live microphone (`hello.mic`) and whether this session is read-only.
+    func sessionMicCapability(available: Bool, codec: String, rate: Int, channels: Int, device: String?, readOnly: Bool)
+    /// Host confirmed live microphone state (`{"t":"mic","on":true|false}`).
+    func sessionMicState(active: Bool)
     /// Shareable windows list returned by `wl`.
     func sessionWindowsList(_ windows: [RemoteWindow], ax: Bool)
     /// Active single-app window stream update (`{"t":"win"}`), with rebuilt stripe(s) when active.
@@ -176,6 +180,27 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
     let audio = AudioPlayer()
     /// True when the connected host advertised `hello.audio = true`.
     private(set) var audioAvailable = false
+    /// True when the connected host advertised `hello.readOnly = true`.
+    private(set) var readOnly = false
+    /// True when the connected host advertised `hello.mic = true` (and is writable).
+    private(set) var micAvailable = false
+    private(set) var micCodec = MicProtocol.defaultCodec
+    private(set) var micRate = MicProtocol.defaultRate
+    private(set) var micChannels = MicProtocol.defaultChannels
+    private(set) var micDevice: String?
+
+    @discardableResult
+    func setMicEnabled(_ enabled: Bool) -> Bool {
+        if enabled && (!micAvailable || readOnly) { return false }
+        return send(MicProtocol.controlMessage(enabled: enabled))
+    }
+
+    @discardableResult
+    func sendMicFrame(_ frame: Data) -> Bool {
+        guard connected, !readOnly, micAvailable, let task else { return false }
+        task.send(.data(frame)) { _ in }
+        return true
+    }
     /// Desktop audio on (persisted; muted/off by default so it never blasts unexpectedly).
     var audioOn: Bool {
         get { UserDefaults.standard.bool(forKey: "audioEnabled") }
@@ -325,12 +350,16 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
         connected = false
         audioAvailable = false
         audio.stop()
+        readOnly = false
+        micAvailable = false
+        micDevice = nil
         reportedDisplay = false
         pending.removeAll()
         stripes.forEach { $0.reset() }
         delegate?.sessionWindowCapability(available: false, ax: false)
         delegate?.sessionFillPassword(available: false)
         delegate?.sessionAudioCapability(available: false, codec: SystemAudioProtocol.defaultCodec, rate: SystemAudioProtocol.defaultRate, channels: SystemAudioProtocol.defaultChannels)
+        delegate?.sessionMicCapability(available: false, codec: MicProtocol.defaultCodec, rate: MicProtocol.defaultRate, channels: MicProtocol.defaultChannels, device: nil, readOnly: false)
         guard retry, !stopped else { return }
         delegate?.sessionState("Reconnecting…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -382,9 +411,20 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
             } else {
                 audio.stop()
             }
+            let isReadOnly = j["readOnly"] as? Bool ?? false
+            readOnly = isReadOnly
+            let micCap = MicProtocol.parseHello(j)
+            micAvailable = micCap.available && !isReadOnly
+            micCodec = micCap.codec
+            micRate = micCap.rate
+            micChannels = micCap.channels
+            micDevice = micCap.device
+            delegate?.sessionMicCapability(available: micAvailable, codec: micCap.codec, rate: micCap.rate, channels: micCap.channels, device: micCap.device, readOnly: isReadOnly)
             sendPasteboard() // anything copied on the iPad while disconnected
         case "hostCursor":
             delegate?.sessionHostCursor(available: true, on: j["on"] as? Bool ?? false)
+        case "mic":
+            delegate?.sessionMicState(active: j["on"] as? Bool ?? false)
         case "windows":
             let parsed = WindowModeProtocol.parseWindowsList(j)
             delegate?.sessionWindowsList(parsed.list, ax: parsed.ax)

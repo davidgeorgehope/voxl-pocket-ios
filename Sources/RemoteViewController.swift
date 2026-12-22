@@ -28,6 +28,13 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// Fill Password (key.fill): shown only when the host advertises hello.fillPassword.
     private let fillPasswordButton = UIButton(type: .system)
     private var fillPasswordAvailable = false
+    private let dictationButton = UIButton(type: .system)
+    private let micButton = UIButton(type: .system)
+    private let dictation = DictationController()
+    private let micStreamer = MicStreamer()
+    private var sessionWritable = false
+    private var micAvailable = false
+    private var micDeviceName: String?
     /// Set by a long-press so the touch-up that ends it doesn't also fill.
     private var fillPasswordLongPressHandled = false
     private let laptopButton = UIButton(type: .system)
@@ -145,6 +152,15 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         styleChrome(audioButton)
         audioButton.isHidden = true
         updateAudioButton()
+        dictationButton.addTarget(self, action: #selector(toggleDictation), for: .touchUpInside)
+        styleChrome(dictationButton)
+        dictationButton.isHidden = true
+        updateDictationButton()
+        micButton.addTarget(self, action: #selector(toggleMic), for: .touchUpInside)
+        styleChrome(micButton)
+        micButton.isHidden = true
+        updateMicButton()
+        wireDictationAndMic()
         hostCursorButton.addTarget(self, action: #selector(toggleHostCursor), for: .touchUpInside)
         styleChrome(hostCursorButton)
         hostCursorButton.isHidden = true
@@ -162,10 +178,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         laptopDeck.isHidden = true
         view.addSubview(laptopDeck)
 
-        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, windowButton, fillPasswordButton, densityButton, shortcutButton, audioButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
+        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, windowButton, fillPasswordButton, densityButton, shortcutButton, audioButton, dictationButton, micButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
         chromeStack = stack
         sidebarButtons = [(displayButton, "Display"), (windowButton, "Window"), (densityButton, "Text size"), (shortcutButton, "Command key"),
-                          (audioButton, "Audio"), (fillPasswordButton, "Fill Password"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
+                          (audioButton, "Audio"), (dictationButton, "Dictation"), (micButton, "Live Mic"), (fillPasswordButton, "Fill Password"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
@@ -288,6 +304,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         super.viewWillDisappear(animated)
         navigationController?.interactivePopGestureRecognizer?.isEnabled = true
         stopRepeat()
+        stopDictationAndMic()
         laptopDeck.resetState()
         LaptopMode.isSessionActive = false
         releaseAll()
@@ -508,6 +525,131 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         guard audioAvailable else { return }
         session.setAudioEnabled(!session.audioOn)
         updateAudioButton()
+    }
+
+    // MARK: dictation & live mic
+
+    private func wireDictationAndMic() {
+        dictation.onDelta = { [weak self] delta in
+            self?.applyDictationDelta(delta)
+        }
+        dictation.onStateChange = { [weak self] _ in
+            self?.updateDictationButton()
+        }
+        dictation.onError = { [weak self] msg in
+            self?.fillPasswordNotice("Dictation", msg)
+        }
+
+        micStreamer.onFrame = { [weak self] frame in
+            self?.session.sendMicFrame(frame)
+        }
+        micStreamer.onStateChange = { [weak self] active in
+            guard let self else { return }
+            if !active && self.session.connected {
+                self.session.setMicEnabled(false)
+            }
+            self.updateMicButton()
+        }
+        micStreamer.onError = { [weak self] msg in
+            guard let self else { return }
+            self.session.setMicEnabled(false)
+            self.fillPasswordNotice("Live Mic", msg)
+        }
+    }
+
+    private func applyDictationDelta(_ delta: DictationDelta) {
+        guard session.connected, sessionWritable else { return }
+        for _ in 0..<delta.backspaces {
+            key(0xff08, true); key(0xff08, false)
+        }
+        for u in delta.insert.unicodeScalars {
+            let sym = (u == "\n") ? 0xff0d : RemoteViewController.keysym(for: u)
+            key(sym, true); key(sym, false)
+        }
+    }
+
+    private func updateDictationButton() {
+        let on = dictation.isActive
+        dictationButton.setImage(UIImage(systemName: "waveform"), for: .normal)
+        dictationButton.backgroundColor = on ? UIColor.systemRed.withAlphaComponent(0.85) : UIColor(white: 0, alpha: 0.45)
+        dictationButton.accessibilityLabel = on ? "Stop dictation" : "Start dictation"
+    }
+
+    private func updateMicButton() {
+        let on = micStreamer.isActive
+        micButton.setImage(UIImage(systemName: on ? "mic.fill" : "mic.slash.fill"), for: .normal)
+        micButton.backgroundColor = on ? UIColor.systemRed.withAlphaComponent(0.85) : UIColor(white: 0, alpha: 0.45)
+        if let dev = micDeviceName, !dev.isEmpty {
+            micButton.accessibilityLabel = on ? "Stop live mic (\(dev))" : "Start live mic (\(dev))"
+        } else {
+            micButton.accessibilityLabel = on ? "Stop live mic" : "Start live mic"
+        }
+    }
+
+    private func stopDictationIfActive() {
+        if dictation.isActive {
+            dictation.stop()
+            updateDictationButton()
+        }
+    }
+
+    private func stopMicIfActive() {
+        if micStreamer.isActive {
+            micStreamer.stop()
+            session.setMicEnabled(false)
+            updateMicButton()
+        }
+    }
+
+    private func stopDictationAndMic() {
+        stopDictationIfActive()
+        stopMicIfActive()
+    }
+
+    @objc private func toggleDictation() {
+        guard session.connected, sessionWritable else { return }
+        if dictation.isActive {
+            stopDictationIfActive()
+        } else {
+            stopMicIfActive()
+            dictation.start()
+        }
+    }
+
+    @objc private func toggleMic() {
+        guard session.connected, sessionWritable, micAvailable else { return }
+        if micStreamer.isActive {
+            stopMicIfActive()
+        } else {
+            stopDictationIfActive()
+            if session.setMicEnabled(true) {
+                micStreamer.start()
+            }
+        }
+    }
+
+    func sessionMicCapability(available: Bool, codec: String, rate: Int, channels: Int, device: String?, readOnly: Bool) {
+        let connectedWritable = session.connected && !readOnly
+        sessionWritable = connectedWritable
+        micAvailable = available && connectedWritable
+        micDeviceName = device
+        if !connectedWritable {
+            stopDictationIfActive()
+        }
+        if !micAvailable {
+            stopMicIfActive()
+        }
+        dictationButton.isHidden = !connectedWritable
+        micButton.isHidden = !micAvailable
+        updateDictationButton()
+        updateMicButton()
+    }
+
+    func sessionMicState(active: Bool) {
+        if !active && micStreamer.isActive {
+            micStreamer.stop()
+            updateMicButton()
+        }
     }
 
     /// Lit while the host draws its own cursor into the video; our cursor is then
