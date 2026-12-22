@@ -27,6 +27,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// Fill Password (key.fill): shown only when the host advertises hello.fillPassword.
     private let fillPasswordButton = UIButton(type: .system)
     private var fillPasswordAvailable = false
+    /// Set by a long-press so the touch-up that ends it doesn't also fill.
+    private var fillPasswordLongPressHandled = false
     private let laptopButton = UIButton(type: .system)
     private let foldObserver = FoldObserver()
     private let laptopDeck = LaptopDeckView()
@@ -537,6 +539,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var fillPasswordHost: String { session.host.url }
 
     @objc private func fillPasswordTapped() {
+        if fillPasswordLongPressHandled { fillPasswordLongPressHandled = false; return }
         guard fillPasswordAvailable else { return }
         if FaceIDPasswordStore.hasPassword(for: fillPasswordHost) {
             FaceIDPasswordStore.read(for: fillPasswordHost, reason: "Unlock the Mac password to fill it") { [weak self] result in
@@ -556,6 +559,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
 
     @objc private func fillPasswordLongPressed(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began, fillPasswordAvailable else { return }
+        fillPasswordLongPressHandled = true
         let saved = FaceIDPasswordStore.hasPassword(for: fillPasswordHost)
         let sheet = UIAlertController(title: "Fill Password", message: saved ? "A Mac password is saved for this host, protected by Face ID." : "No Mac password is saved for this host yet.", preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: saved ? "Update saved Mac password" : "Save Mac password", style: .default) { [weak self] _ in
