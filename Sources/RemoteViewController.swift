@@ -24,6 +24,11 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var windowMode = WindowModeState()
     private var remoteWindows: [RemoteWindow] = []
     private weak var windowPicker: WindowPickerViewController?
+    /// Fill Password (key.fill): shown only when the host advertises hello.fillPassword.
+    private let fillPasswordButton = UIButton(type: .system)
+    private var fillPasswordAvailable = false
+    /// Set by a long-press so the touch-up that ends it doesn't also fill.
+    private var fillPasswordLongPressHandled = false
     private let laptopButton = UIButton(type: .system)
     private let foldObserver = FoldObserver()
     private let laptopDeck = LaptopDeckView()
@@ -146,6 +151,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         styleChrome(windowButton)
         windowButton.isHidden = true
         updateWindowButton()
+        setupFillPasswordButton()
         laptopButton.showsMenuAsPrimaryAction = true
         styleChrome(laptopButton)
         updateLaptopMenu()
@@ -154,10 +160,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         laptopDeck.isHidden = true
         view.addSubview(laptopDeck)
 
-        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, windowButton, densityButton, shortcutButton, audioButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
+        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, windowButton, fillPasswordButton, densityButton, shortcutButton, audioButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
         chromeStack = stack
         sidebarButtons = [(displayButton, "Display"), (windowButton, "Window"), (densityButton, "Text size"), (shortcutButton, "Command key"),
-                          (audioButton, "Audio"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
+                          (audioButton, "Audio"), (fillPasswordButton, "Fill Password"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
@@ -510,6 +516,101 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         hostCursorButton.isHidden = !available
         hostCursorOn = available && on
         updateHostCursorButton()
+    }
+
+    // MARK: Fill Password (Face ID)
+
+    private func setupFillPasswordButton() {
+        fillPasswordButton.setImage(UIImage(systemName: "key.fill"), for: .normal)
+        fillPasswordButton.accessibilityLabel = "Fill Password"
+        fillPasswordButton.accessibilityHint = "Types the saved Mac password after Face ID. Long-press to change or delete it."
+        fillPasswordButton.addTarget(self, action: #selector(fillPasswordTapped), for: .touchUpInside)
+        styleChrome(fillPasswordButton)
+        fillPasswordButton.isHidden = true
+        let lp = UILongPressGestureRecognizer(target: self, action: #selector(fillPasswordLongPressed(_:)))
+        fillPasswordButton.addGestureRecognizer(lp)
+    }
+
+    func sessionFillPassword(available: Bool) {
+        fillPasswordAvailable = available
+        fillPasswordButton.isHidden = !available
+    }
+
+    private var fillPasswordHost: String { session.host.url }
+
+    @objc private func fillPasswordTapped() {
+        if fillPasswordLongPressHandled { fillPasswordLongPressHandled = false; return }
+        guard fillPasswordAvailable else { return }
+        if FaceIDPasswordStore.hasPassword(for: fillPasswordHost) {
+            FaceIDPasswordStore.read(for: fillPasswordHost, reason: "Unlock the Mac password to fill it") { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let pw):
+                    if !self.session.sendFillPassword(pw) { self.fillPasswordNotice("Not connected", "The password wasn't sent.") }
+                case .failure(let e):
+                    if case FaceIDPasswordStore.StoreError.cancelled = e { return }
+                    self.fillPasswordNotice("Couldn't read the saved password", e.localizedDescription)
+                }
+            }
+        } else {
+            promptSaveMacPassword(fillAfter: true)
+        }
+    }
+
+    @objc private func fillPasswordLongPressed(_ g: UILongPressGestureRecognizer) {
+        guard g.state == .began, fillPasswordAvailable else { return }
+        fillPasswordLongPressHandled = true
+        let saved = FaceIDPasswordStore.hasPassword(for: fillPasswordHost)
+        let sheet = UIAlertController(title: "Fill Password", message: saved ? "A Mac password is saved for this host, protected by Face ID." : "No Mac password is saved for this host yet.", preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: saved ? "Update saved Mac password" : "Save Mac password", style: .default) { [weak self] _ in
+            self?.promptSaveMacPassword(fillAfter: false)
+        })
+        if saved {
+            sheet.addAction(UIAlertAction(title: "Delete saved Mac password", style: .destructive) { [weak self] _ in
+                guard let self else { return }
+                FaceIDPasswordStore.delete(for: self.fillPasswordHost)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = fillPasswordButton
+        sheet.popoverPresentationController?.sourceRect = fillPasswordButton.bounds
+        present(sheet, animated: true)
+    }
+
+    /// Secure text field to save the Mac login password in the Face ID Keychain.
+    private func promptSaveMacPassword(fillAfter: Bool) {
+        let a = UIAlertController(title: "Save Mac password",
+                                  message: "Stored on this iPhone in the Keychain, unlocked only by Face ID. Filling types it on the Mac without pressing Return.",
+                                  preferredStyle: .alert)
+        a.addTextField { tf in
+            tf.isSecureTextEntry = true
+            tf.placeholder = "Mac login password"
+            tf.textContentType = .password
+            tf.autocorrectionType = .no
+            tf.autocapitalizationType = .none
+        }
+        let save: (Bool) -> Void = { [weak self, weak a] fill in
+            guard let self, let pw = a?.textFields?.first?.text, !FillPasswordProtocol.stripLineBreaks(pw).isEmpty else { return }
+            do {
+                try FaceIDPasswordStore.save(pw, for: self.fillPasswordHost)
+            } catch {
+                self.fillPasswordNotice("Couldn't save the password", error.localizedDescription)
+                return
+            }
+            if fill, !self.session.sendFillPassword(pw) { self.fillPasswordNotice("Not connected", "The password was saved but not sent.") }
+        }
+        if fillAfter {
+            a.addAction(UIAlertAction(title: "Save & Fill", style: .default) { _ in save(true) })
+        }
+        a.addAction(UIAlertAction(title: "Save", style: .default) { _ in save(false) })
+        a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(a, animated: true)
+    }
+
+    private func fillPasswordNotice(_ title: String, _ msg: String) {
+        let a = UIAlertController(title: title, message: msg, preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "OK", style: .default))
+        present(a, animated: true)
     }
 
     // MARK: single-app window mode

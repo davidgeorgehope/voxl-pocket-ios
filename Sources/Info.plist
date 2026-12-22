@@ -27,6 +27,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Voxl Pocket uses Face ID to unlock the saved Mac password before filling it on the Mac.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Voxl Pocket connects to computers on your local network that run the voxl server.</string>
 	<key>UIApplicationSceneManifest</key>

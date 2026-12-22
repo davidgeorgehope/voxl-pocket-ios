@@ -150,6 +150,8 @@ protocol SessionDelegate: AnyObject {
     func sessionHostCursor(available: Bool, on: Bool)
     /// The host supports single-app window mode (`--window-mode`), and whether AX is trusted.
     func sessionWindowCapability(available: Bool, ax: Bool)
+    /// The host accepts Fill Password (`fp,<base64>`, hello.fillPassword): macOS, not read-only.
+    func sessionFillPassword(available: Bool)
     /// Shareable windows list returned by `wl`.
     func sessionWindowsList(_ windows: [RemoteWindow], ax: Bool)
     /// Active single-app window stream update (`{"t":"win"}`), with rebuilt stripe(s) when active.
@@ -271,6 +273,14 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
         urlSession.invalidateAndCancel()
     }
 
+    /// Fill Password: sends `fp,<base64-utf8>` over the authenticated socket. The host
+    /// types it without pressing Return. The password is never logged.
+    @discardableResult
+    func sendFillPassword(_ password: String) -> Bool {
+        guard let msg = FillPasswordProtocol.message(password) else { return false }
+        return send(msg)
+    }
+
     /// Returns whether the message was queued (false while disconnected).
     @discardableResult
     func send(_ s: String) -> Bool {
@@ -308,6 +318,7 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
         pending.removeAll()
         stripes.forEach { $0.reset() }
         delegate?.sessionWindowCapability(available: false, ax: false)
+        delegate?.sessionFillPassword(available: false)
         guard retry, !stopped else { return }
         delegate?.sessionState("Reconnecting…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -350,6 +361,7 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
             delegate?.sessionVirtualDisplay(available: j["vd"] as? Bool ?? false, active: j["virtual"] as? Bool ?? false)
             delegate?.sessionHostCursor(available: j["hostCursor"] is Bool, on: j["hostCursor"] as? Bool ?? false)
             delegate?.sessionWindowCapability(available: j["windows"] as? Bool ?? false, ax: j["ax"] as? Bool ?? false)
+            delegate?.sessionFillPassword(available: j["fillPassword"] as? Bool ?? false)
             sendPasteboard() // anything copied on the iPad while disconnected
         case "hostCursor":
             delegate?.sessionHostCursor(available: true, on: j["on"] as? Bool ?? false)
