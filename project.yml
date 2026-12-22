@@ -38,6 +38,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSFaceIDUsageDescription: Voxl Pocket uses Face ID to unlock the saved Mac password before filling it on the Mac.
         NSLocalNetworkUsageDescription: Voxl Pocket connects to computers on your local network that run the voxl server.
         UILaunchScreen: {}
         UIRequiresFullScreen: false
