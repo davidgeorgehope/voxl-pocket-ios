@@ -148,6 +148,12 @@ protocol SessionDelegate: AnyObject {
     /// The host can draw its own cursor into the video (a mouse on the PC itself), and
     /// whether it does now. Hosts without the feature leave it unavailable.
     func sessionHostCursor(available: Bool, on: Bool)
+    /// The host supports single-app window mode (`--window-mode`), and whether AX is trusted.
+    func sessionWindowCapability(available: Bool, ax: Bool)
+    /// Shareable windows list returned by `wl`.
+    func sessionWindowsList(_ windows: [RemoteWindow], ax: Bool)
+    /// Active single-app window stream update (`{"t":"win"}`), with rebuilt stripe(s) when active.
+    func sessionWindowMode(_ json: [String: Any], stripes: [Stripe]?)
     func sessionState(_ text: String?)
     /// The host refused the saved password, which is now forgotten.
     func sessionAuthFailed()
@@ -301,6 +307,7 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
         reportedDisplay = false
         pending.removeAll()
         stripes.forEach { $0.reset() }
+        delegate?.sessionWindowCapability(available: false, ax: false)
         guard retry, !stopped else { return }
         delegate?.sessionState("Reconnecting…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -342,9 +349,26 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
                                    os: j["os"] as? String)
             delegate?.sessionVirtualDisplay(available: j["vd"] as? Bool ?? false, active: j["virtual"] as? Bool ?? false)
             delegate?.sessionHostCursor(available: j["hostCursor"] is Bool, on: j["hostCursor"] as? Bool ?? false)
+            delegate?.sessionWindowCapability(available: j["windows"] as? Bool ?? false, ax: j["ax"] as? Bool ?? false)
             sendPasteboard() // anything copied on the iPad while disconnected
         case "hostCursor":
             delegate?.sessionHostCursor(available: true, on: j["on"] as? Bool ?? false)
+        case "windows":
+            let parsed = WindowModeProtocol.parseWindowsList(j)
+            delegate?.sessionWindowsList(parsed.list, ax: parsed.ax)
+        case "win":
+            let id = j["id"] as? Int ?? 0
+            let w = j["w"] as? Int ?? 0, h = j["h"] as? Int ?? 0
+            if id > 0, w > 0, h > 0 {
+                stripes.forEach { $0.layer.removeFromSuperlayer() }
+                let st = Stripe(y: 0, height: h, width: w)
+                st.codec = codec
+                stripes = [st]
+                pending.removeAll()
+                delegate?.sessionWindowMode(j, stripes: stripes)
+            } else {
+                delegate?.sessionWindowMode(j, stripes: nil)
+            }
         case "codec":
             codec = j["c"] as? String ?? "h264"
             stripes.forEach { $0.codec = codec }
