@@ -64,7 +64,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var cursor = CGPoint.zero      // desktop pixels
     private var hotspot = CGPoint.zero
     private var lastMove = ""
-    private var trackpad = true
+    /// Trackpad (relative) vs Direct Touch on the stream canvas; persisted across sessions.
+    private var trackpad = RemoteInputMode.load().isTrackpad
     private var pinching = false
     private var scrollAcc = CGPoint.zero
     private var heldKeys: [Int: Int] = [:] // HID usage -> keysym sent on press
@@ -128,7 +129,6 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         backButton.accessibilityLabel = "Hosts"
         let kbButton = chromeButton("keyboard", #selector(toggleKeyboard))
         updateModeButton()
-        modeButton.addTarget(self, action: #selector(toggleMode), for: .touchUpInside)
         styleChrome(modeButton)
         scrollButton.showsMenuAsPrimaryAction = true
         styleChrome(scrollButton)
@@ -181,7 +181,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         let stack = UIStackView(arrangedSubviews: [backButton, displayButton, windowButton, fillPasswordButton, densityButton, shortcutButton, audioButton, dictationButton, micButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
         chromeStack = stack
         sidebarButtons = [(displayButton, "Display"), (windowButton, "Window"), (densityButton, "Text size"), (shortcutButton, "Command key"),
-                          (audioButton, "Audio"), (dictationButton, "Dictation"), (micButton, "Live Mic"), (fillPasswordButton, "Fill Password"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
+                          (audioButton, "Audio"), (dictationButton, "Dictation"), (micButton, "Live Mic"), (fillPasswordButton, "Fill Password"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Input mode")]
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
@@ -481,12 +481,45 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         b.heightAnchor.constraint(equalToConstant: 40).isActive = true
     }
 
+    private var inputMode: RemoteInputMode { trackpad ? .trackpad : .directTouch }
+
+    /// Toolbar / sidebar button: shows the current mode's symbol and opens a menu that
+    /// names both modes ("Direct Touch" / "Trackpad").
     private func updateModeButton() {
-        modeButton.setImage(UIImage(systemName: trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"), for: .normal)
-        modeButton.accessibilityLabel = trackpad ? "Trackpad mode" : "Touch mode"
+        let mode = inputMode
+        modeButton.setImage(UIImage(systemName: mode.symbolName), for: .normal)
+        modeButton.accessibilityLabel = "Input mode"
+        modeButton.accessibilityValue = mode.title
+        modeButton.showsMenuAsPrimaryAction = true
+        modeButton.menu = UIMenu(title: "Input mode: \(mode.title)", children: [
+            UIAction(title: "Direct Touch",
+                     subtitle: "Tap and drag directly on the Mac screen",
+                     image: UIImage(systemName: RemoteInputMode.directTouch.symbolName),
+                     state: mode == .directTouch ? .on : .off) { [weak self] _ in
+                self?.setInputMode(.directTouch)
+            },
+            UIAction(title: "Trackpad",
+                     subtitle: "Move the pointer relatively; tap to click, two fingers to right-click or scroll",
+                     image: UIImage(systemName: RemoteInputMode.trackpad.symbolName),
+                     state: mode == .trackpad ? .on : .off) { [weak self] _ in
+                self?.setInputMode(.trackpad)
+            },
+        ])
+        laptopDeck.updateInputMode(mode)
     }
 
-    @objc private func toggleMode() { trackpad.toggle(); updateModeButton() }
+    private func setInputMode(_ mode: RemoteInputMode) {
+        let wantTrackpad = mode.isTrackpad
+        if wantTrackpad != trackpad {
+            // Don't leave a button held from a direct-touch drag or trackpad hold-drag.
+            button(1, false)
+            trackpad = wantTrackpad
+        }
+        // An explicit choice replaces whatever the external-display override would restore.
+        restoreTouchOnUnplug = false
+        RemoteInputMode.save(mode)
+        updateModeButton()
+    }
 
     private func updateScrollMenu() {
         let on = InputMap.naturalScrolling
@@ -873,13 +906,19 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         laptopButton.tintColor = laptopActive ? .systemBlue : .white
         laptopButton.accessibilityLabel = "Laptop mode"
         laptopButton.accessibilityValue = laptopActive ? "On (\(pref.title))" : pref.title
+        let deck = laptopDeck.deckLayout
+        let layoutMenu = UIMenu(title: "Bottom half", options: .displayInline, children: LaptopDeckLayout.allCases.map { l in
+            UIAction(title: l.title, state: l == deck ? .on : .off) { [weak self] _ in
+                self?.setLaptopDeckLayout(l)
+            }
+        })
         laptopButton.menu = UIMenu(title: "Laptop mode", children: LaptopMode.Preference.allCases.map { p in
             UIAction(title: p.title, state: p == pref ? .on : .off) { [weak self] _ in
                 LaptopMode.preference = p
                 self?.updateLaptopMenu()
                 self?.view.setNeedsLayout()
             }
-        })
+        } + [layoutMenu])
     }
 
     @objc private func toggleKeyboard() {
@@ -1767,7 +1806,7 @@ extension RemoteViewController: DuoRemoteControlling {
     func duoChromeButtons() -> [UIButton] {
         sidebarButtons.filter { $0.1 != "Keyboard" }.map { b, name in
             if b.accessibilityLabel == nil || b.accessibilityLabel == "" { b.accessibilityLabel = name }
-            if name == "Audio" || name == "Pointer mode" { b.accessibilityLabel = name }
+            if name == "Audio" || name == "Input mode" { b.accessibilityLabel = name }
             return b
         }
     }
@@ -1784,6 +1823,23 @@ extension RemoteViewController: DuoRemoteControlling {
 
 
 extension RemoteViewController {
+    /// Persists and applies the laptop bottom-half layout (keyboard deck vs trackpad + shortcut bar).
+    func setLaptopDeckLayout(_ layout: LaptopDeckLayout) {
+        LaptopDeckLayout.save(layout)
+        laptopDeck.setDeckLayout(layout)
+        laptopDeck.resetState()
+        updateLaptopMenu()
+        view.setNeedsLayout()
+    }
+
+    func laptopDeckDidRequestLayout(_ layout: LaptopDeckLayout) {
+        setLaptopDeckLayout(layout)
+    }
+
+    func laptopDeckDidToggleInputMode() {
+        setInputMode(inputMode.toggled)
+    }
+
     func laptopDeckKeyTap(modifiers: [Int], keysym: Int) {
         modifiers.forEach { key($0, true) }
         key(keysym, true); key(keysym, false)
