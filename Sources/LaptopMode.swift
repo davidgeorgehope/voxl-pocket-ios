@@ -120,6 +120,112 @@ enum LaptopMode {
     }
 }
 
+/// Bottom-half deck layout in laptop mode: the full MacBook keyboard + trackpad deck,
+/// or a large precision trackpad under a compact modifier/shortcut bar.
+enum LaptopDeckLayout: Int, CaseIterable {
+    case keyboard = 0
+    case trackpadShortcuts = 1
+
+    static let preferenceKey = "duoLaptopDeckLayout"
+    static let changed = Notification.Name("VoxlLaptopDeckLayoutChanged")
+
+    var title: String {
+        switch self {
+        case .keyboard: return "Keyboard + Trackpad"
+        case .trackpadShortcuts: return "Trackpad + Shortcut Bar"
+        }
+    }
+
+    /// The layout the instant toggle switches to.
+    var toggled: LaptopDeckLayout { self == .keyboard ? .trackpadShortcuts : .keyboard }
+
+    static func load(from defaults: UserDefaults = .standard) -> LaptopDeckLayout {
+        guard let raw = defaults.object(forKey: preferenceKey) as? Int,
+              let v = LaptopDeckLayout(rawValue: raw) else { return .keyboard }
+        return v
+    }
+
+    static func save(_ v: LaptopDeckLayout, to defaults: UserDefaults = .standard) {
+        defaults.set(v.rawValue, forKey: preferenceKey)
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+}
+
+/// Pure-logic contents and modifier resolution for the laptop-mode shortcut bar.
+enum LaptopShortcutBar {
+    struct Item: Equatable {
+        enum Kind: Equatable {
+            case modifier(Int)
+            /// A key tap, optionally with its own modifiers (e.g. Cmd+C).
+            case key(keysym: Int, modifiers: [Int], repeats: Bool)
+            /// Switches back to the full keyboard deck.
+            case showKeyboard
+        }
+        let label: String
+        let windowsLabel: String?
+        let kind: Kind
+        let accessibility: String
+    }
+
+    static let cmd = LaptopKeyboardLayout.cmdSym
+
+    static let items: [Item] = [
+        Item(label: "⌘", windowsLabel: "Win", kind: .modifier(cmd), accessibility: "Command"),
+        Item(label: "⌥", windowsLabel: "Alt", kind: .modifier(LaptopKeyboardLayout.altSym), accessibility: "Option"),
+        Item(label: "⌃", windowsLabel: "Ctrl", kind: .modifier(LaptopKeyboardLayout.ctrlSym), accessibility: "Control"),
+        Item(label: "⇧", windowsLabel: "Shift", kind: .modifier(LaptopKeyboardLayout.shiftSym), accessibility: "Shift"),
+        Item(label: "esc", windowsLabel: nil, kind: .key(keysym: 0xff1b, modifiers: [], repeats: false), accessibility: "Escape"),
+        Item(label: "⇥", windowsLabel: nil, kind: .key(keysym: 0xff09, modifiers: [], repeats: false), accessibility: "Tab"),
+        Item(label: "⌘Space", windowsLabel: "Win+Space", kind: .key(keysym: 0x20, modifiers: [cmd], repeats: false), accessibility: "Command Space"),
+        Item(label: "⌘Tab", windowsLabel: "Win+Tab", kind: .key(keysym: 0xff09, modifiers: [cmd], repeats: false), accessibility: "Command Tab"),
+        Item(label: "⌘C", windowsLabel: "Ctrl+C", kind: .key(keysym: 0x63, modifiers: [cmd], repeats: false), accessibility: "Copy"),
+        Item(label: "⌘V", windowsLabel: "Ctrl+V", kind: .key(keysym: 0x76, modifiers: [cmd], repeats: false), accessibility: "Paste"),
+        Item(label: "⌘Z", windowsLabel: "Ctrl+Z", kind: .key(keysym: 0x7a, modifiers: [cmd], repeats: false), accessibility: "Undo"),
+        Item(label: "⌘W", windowsLabel: "Ctrl+W", kind: .key(keysym: 0x77, modifiers: [cmd], repeats: false), accessibility: "Close window"),
+        Item(label: "◀", windowsLabel: nil, kind: .key(keysym: 0xff51, modifiers: [], repeats: true), accessibility: "Left arrow"),
+        Item(label: "▲", windowsLabel: nil, kind: .key(keysym: 0xff52, modifiers: [], repeats: true), accessibility: "Up arrow"),
+        Item(label: "▼", windowsLabel: nil, kind: .key(keysym: 0xff54, modifiers: [], repeats: true), accessibility: "Down arrow"),
+        Item(label: "▶", windowsLabel: nil, kind: .key(keysym: 0xff53, modifiers: [], repeats: true), accessibility: "Right arrow"),
+        Item(label: "⌨ Keyboard", windowsLabel: nil, kind: .showKeyboard, accessibility: "Show full keyboard"),
+    ]
+
+    static func label(for item: Item, windowsStyle: Bool) -> String {
+        windowsStyle ? (item.windowsLabel ?? item.label) : item.label
+    }
+
+    /// Modifiers sent with a bar key: the item's own modifiers plus any sticky/held
+    /// bar modifiers, in the keyboard's deterministic order, without duplicates.
+    static func resolve(itemModifiers: [Int], activeModifiers: Set<Int>) -> [Int] {
+        let all = activeModifiers.union(itemModifiers)
+        return LaptopKeyboardLayout.modifierOrder.filter { all.contains($0) }
+    }
+}
+
+/// How finger touches on the remote stream canvas are interpreted.
+enum RemoteInputMode: String, CaseIterable {
+    /// Tap/drag act directly at the touched point on the Mac screen.
+    case directTouch
+    /// Relative pointer movement, tap to click, two-finger right-click and scroll.
+    case trackpad
+
+    static let preferenceKey = "remoteInputMode"
+
+    var title: String { self == .trackpad ? "Trackpad" : "Direct Touch" }
+    var symbolName: String { self == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left" }
+    var toggled: RemoteInputMode { self == .trackpad ? .directTouch : .trackpad }
+    var isTrackpad: Bool { self == .trackpad }
+
+    /// Trackpad is the historical default.
+    static func load(from defaults: UserDefaults = .standard) -> RemoteInputMode {
+        guard let raw = defaults.string(forKey: preferenceKey), let m = RemoteInputMode(rawValue: raw) else { return .trackpad }
+        return m
+    }
+
+    static func save(_ m: RemoteInputMode, to defaults: UserDefaults = .standard) {
+        defaults.set(m.rawValue, forKey: preferenceKey)
+    }
+}
+
 #if canImport(UIKit)
 /// Watches iPhone Duo hinge updates and queries fold division regions on iOS 27.1+.
 /// Safely degrades to no-op on iOS 18..27.0.

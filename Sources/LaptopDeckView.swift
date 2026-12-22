@@ -135,6 +135,10 @@ protocol LaptopDeckDelegate: AnyObject {
     func laptopDeckTrackpadButton(_ button: Int, down: Bool)
     func laptopDeckTrackpadScroll(_ delta: CGPoint)
     func laptopDeckTrackpadScrollEnd()
+    /// The deck layout toggle was tapped; the owner persists and applies the new layout.
+    func laptopDeckDidRequestLayout(_ layout: LaptopDeckLayout)
+    /// The Direct Touch / Trackpad toggle was tapped.
+    func laptopDeckDidToggleInputMode()
 }
 
 /// Bottom-half laptop deck: MacBook-style touch keyboard above a multi-touch trackpad.
@@ -145,6 +149,12 @@ final class LaptopDeckView: UIView, UIGestureRecognizerDelegate {
     private let keyboardContainer = UIView()
     private let trackpadView = UIView()
     private let trackpadHint = UILabel()
+    private let shortcutScroll = UIView()
+    private let layoutToggleButton = UIButton(type: .custom)
+    private let inputModeButton = UIButton(type: .custom)
+    private var shortcutButtons: [(UIButton, LaptopShortcutBar.Item)] = []
+    private(set) var deckLayout: LaptopDeckLayout = LaptopDeckLayout.load()
+    private var inputMode: RemoteInputMode = RemoteInputMode.load()
 
     private var windowsStyle = false
     private var stickyModifiers: Set<Int> = []
@@ -181,8 +191,30 @@ final class LaptopDeckView: UIView, UIGestureRecognizerDelegate {
         trackpadHint.isUserInteractionEnabled = false
         trackpadView.addSubview(trackpadHint)
 
+        shortcutScroll.isMultipleTouchEnabled = true
+        addSubview(shortcutScroll)
+
+        for b in [layoutToggleButton, inputModeButton] {
+            b.layer.cornerRadius = 8
+            b.layer.cornerCurve = .continuous
+            b.backgroundColor = UIColor(white: 0.2, alpha: 1)
+            b.tintColor = .white
+            b.setTitleColor(.white, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+            b.titleLabel?.adjustsFontSizeToFitWidth = true
+            b.titleLabel?.minimumScaleFactor = 0.7
+            addSubview(b)
+        }
+        layoutToggleButton.addTarget(self, action: #selector(layoutToggleTapped), for: .touchUpInside)
+        inputModeButton.addTarget(self, action: #selector(inputModeTapped), for: .touchUpInside)
+        layoutToggleButton.accessibilityIdentifier = "laptopLayoutToggle"
+        inputModeButton.accessibilityIdentifier = "laptopInputModeToggle"
+
         rebuildKeys()
+        rebuildShortcutBar()
         setupTrackpadGestures()
+        applyLayoutVisibility()
+        refreshToggleButtons()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -193,6 +225,7 @@ final class LaptopDeckView: UIView, UIGestureRecognizerDelegate {
         guard windowsStyle != self.windowsStyle else { return }
         self.windowsStyle = windowsStyle
         rebuildKeys()
+        rebuildShortcutBar()
         setNeedsLayout()
     }
 
@@ -202,6 +235,48 @@ final class LaptopDeckView: UIView, UIGestureRecognizerDelegate {
         heldModifiers.removeAll()
         chordUsed.removeAll()
         refreshKeyAppearance()
+    }
+
+    func setDeckLayout(_ layout: LaptopDeckLayout) {
+        guard layout != deckLayout else { return }
+        stopRepeat()
+        deckLayout = layout
+        applyLayoutVisibility()
+        refreshToggleButtons()
+        setNeedsLayout()
+    }
+
+    func updateInputMode(_ mode: RemoteInputMode) {
+        inputMode = mode
+        refreshToggleButtons()
+    }
+
+    private func applyLayoutVisibility() {
+        let shortcuts = deckLayout == .trackpadShortcuts
+        keyboardContainer.isHidden = shortcuts
+        shortcutScroll.isHidden = !shortcuts
+        // The shortcut bar carries its own "Keyboard" button; the header toggle is for the keyboard deck.
+        layoutToggleButton.isHidden = shortcuts
+        trackpadHint.text = shortcuts ? "PRECISION TRACKPAD" : "TRACKPAD"
+    }
+
+    private func refreshToggleButtons() {
+        layoutToggleButton.setImage(UIImage(systemName: "rectangle.and.hand.point.up.left"), for: .normal)
+        layoutToggleButton.setTitle(" Trackpad + Shortcuts", for: .normal)
+        layoutToggleButton.accessibilityLabel = "Switch to Trackpad + Shortcut Bar"
+        inputModeButton.setImage(UIImage(systemName: inputMode.symbolName), for: .normal)
+        inputModeButton.setTitle(" " + inputMode.title, for: .normal)
+        inputModeButton.accessibilityLabel = "Input mode: \(inputMode.title)"
+        inputModeButton.accessibilityHint = "Switches the remote screen between Direct Touch and Trackpad"
+        inputModeButton.backgroundColor = inputMode == .directTouch ? UIColor.systemIndigo : UIColor(white: 0.2, alpha: 1)
+    }
+
+    @objc private func layoutToggleTapped() {
+        delegate?.laptopDeckDidRequestLayout(deckLayout.toggled)
+    }
+
+    @objc private func inputModeTapped() {
+        delegate?.laptopDeckDidToggleInputMode()
     }
 
     private var activeModifiers: Set<Int> { stickyModifiers.union(heldModifiers) }
@@ -260,9 +335,28 @@ final class LaptopDeckView: UIView, UIGestureRecognizerDelegate {
         divider.frame = CGRect(x: 0, y: 0, width: w, height: 1)
 
         let sidePad: CGFloat = max(8, min(14, w * 0.02))
-        let topPad: CGFloat = 8
         let bottomSafe = max(safeAreaInsets.bottom, 8)
         let deckGap: CGFloat = 10
+
+        // Header row: layout toggle (keyboard deck only) + Direct Touch / Trackpad toggle.
+        let headerH: CGFloat = 32
+        let headerY: CGFloat = 6
+        let toggleW = min(190, max(120, w * 0.28))
+        let modeW = min(150, max(110, w * 0.22))
+        inputModeButton.frame = CGRect(x: w - sidePad - modeW, y: headerY, width: modeW, height: headerH)
+        layoutToggleButton.frame = CGRect(x: sidePad, y: headerY, width: toggleW, height: headerH)
+        let topPad: CGFloat = headerY + headerH + 6
+
+        if deckLayout == .trackpadShortcuts {
+            let barH: CGFloat = 44
+            shortcutScroll.frame = CGRect(x: sidePad, y: topPad, width: max(0, w - sidePad * 2), height: barH)
+            layoutShortcutBar(height: barH)
+            let tpY = shortcutScroll.frame.maxY + deckGap
+            let tpH = max(44, h - tpY - bottomSafe)
+            trackpadView.frame = CGRect(x: sidePad, y: tpY, width: max(0, w - sidePad * 2), height: tpH)
+            trackpadHint.frame = CGRect(x: 0, y: tpH - 22, width: trackpadView.bounds.width, height: 16)
+            return
+        }
         let availH = max(0, h - topPad - bottomSafe - deckGap)
 
         // MacBook proportion: keyboard ~54% of bottom half, trackpad ~46%.
@@ -322,6 +416,130 @@ final class LaptopDeckView: UIView, UIGestureRecognizerDelegate {
 
     private func keyFor(_ button: UIButton) -> LaptopKey? {
         keyButtons.first { $0.0 === button }?.1
+    }
+
+    // MARK: shortcut bar
+
+    private func rebuildShortcutBar() {
+        shortcutScroll.subviews.forEach { $0.removeFromSuperview() }
+        shortcutButtons = LaptopShortcutBar.items.map { item in
+            let b = UIButton(type: .custom)
+            b.layer.cornerRadius = 8
+            b.layer.cornerCurve = .continuous
+            b.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+            b.titleLabel?.adjustsFontSizeToFitWidth = true
+            b.titleLabel?.minimumScaleFactor = 0.6
+            b.setTitleColor(.white, for: .normal)
+            b.setTitle(LaptopShortcutBar.label(for: item, windowsStyle: windowsStyle), for: .normal)
+            b.accessibilityLabel = item.accessibility
+            b.isMultipleTouchEnabled = true
+            if case .showKeyboard = item.kind {
+                b.setImage(UIImage(systemName: "keyboard"), for: .normal)
+                b.tintColor = .white
+                b.setTitle(" Keyboard", for: .normal)
+                b.addTarget(self, action: #selector(showKeyboardTapped), for: .touchUpInside)
+            } else {
+                b.addTarget(self, action: #selector(shortcutTouchDown(_:)), for: .touchDown)
+                b.addTarget(self, action: #selector(shortcutTouchUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+            }
+            shortcutScroll.addSubview(b)
+            return (b, item)
+        }
+        refreshKeyAppearance()
+    }
+
+    @objc private func showKeyboardTapped() {
+        delegate?.laptopDeckDidRequestLayout(.keyboard)
+    }
+
+    private func layoutShortcutBar(height: CGFloat) {
+        let gap: CGFloat = 5
+        let avail = shortcutScroll.bounds.width
+        let n = CGFloat(shortcutButtons.count)
+        // Fit everything when possible; otherwise keep a comfortable minimum and scroll.
+        let minW: CGFloat = 40
+        func width(_ item: LaptopShortcutBar.Item) -> CGFloat {
+            switch item.kind {
+            case .showKeyboard: return 104
+            case .key(_, let mods, _): return mods.isEmpty ? 44 : 68
+            case .modifier: return 44
+            }
+        }
+        let natural = shortcutButtons.reduce(CGFloat(0)) { $0 + width($1.1) } + gap * (n - 1)
+        let scale = natural < avail || natural <= 0 ? 1 : max(0, avail - gap * (n - 1)) / max(1, natural - gap * (n - 1))
+        var x: CGFloat = 0
+        let extra = natural < avail ? (avail - natural) / n : 0
+        for (b, item) in shortcutButtons {
+            let bw = max(scale < 1 ? 24 : minW, width(item) * scale + extra)
+            b.frame = CGRect(x: x, y: 2, width: bw, height: height - 4)
+            x += bw + gap
+        }
+        
+    }
+
+    private func shortcutItem(for button: UIButton) -> LaptopShortcutBar.Item? {
+        shortcutButtons.first { $0.0 === button }?.1
+    }
+
+    @objc private func shortcutTouchDown(_ sender: UIButton) {
+        guard let item = shortcutItem(for: sender) else { return }
+        switch item.kind {
+        case .modifier(let sym):
+            heldModifiers.insert(sym)
+            chordUsed.remove(sym)
+            refreshKeyAppearance()
+        case .key(let sym, let mods, let repeats):
+            sender.backgroundColor = UIColor(white: 0.36, alpha: 1)
+            fireShortcut(keysym: sym, modifiers: mods)
+            if repeats { startShortcutRepeat(keysym: sym, modifiers: mods) }
+        case .showKeyboard:
+            break
+        }
+    }
+
+    @objc private func shortcutTouchUp(_ sender: UIButton) {
+        guard let item = shortcutItem(for: sender) else { return }
+        if case .modifier(let sym) = item.kind {
+            heldModifiers.remove(sym)
+            if chordUsed.remove(sym) != nil {
+                stickyModifiers.remove(sym)
+            } else if stickyModifiers.contains(sym) {
+                stickyModifiers.remove(sym)
+            } else {
+                stickyModifiers.insert(sym)
+            }
+        }
+        if shortcutRepeatKeysym != nil { stopRepeat() }
+        refreshKeyAppearance()
+    }
+
+    private func fireShortcut(keysym: Int, modifiers: [Int]) {
+        let resolved = LaptopShortcutBar.resolve(itemModifiers: modifiers, activeModifiers: activeModifiers)
+        delegate?.laptopDeckKeyTap(modifiers: resolved, keysym: keysym)
+        for m in heldModifiers { chordUsed.insert(m) }
+        if !stickyModifiers.isEmpty {
+            stickyModifiers.removeAll()
+            refreshKeyAppearance()
+        }
+    }
+
+    private var shortcutRepeatKeysym: Int?
+
+    private func startShortcutRepeat(keysym: Int, modifiers: [Int]) {
+        stopRepeat()
+        shortcutRepeatKeysym = keysym
+        let t = Timer(timeInterval: 0.4, repeats: false) { [weak self] _ in
+            guard let self, self.shortcutRepeatKeysym != nil else { return }
+            self.fireShortcut(keysym: keysym, modifiers: modifiers)
+            let r = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+                guard let self, self.shortcutRepeatKeysym != nil else { return }
+                self.fireShortcut(keysym: keysym, modifiers: modifiers)
+            }
+            RunLoop.main.add(r, forMode: .common)
+            self.repeatTimer = r
+        }
+        RunLoop.main.add(t, forMode: .common)
+        repeatTimer = t
     }
 
     @objc private func keyTouchDown(_ sender: UIButton) {
@@ -392,11 +610,21 @@ final class LaptopDeckView: UIView, UIGestureRecognizerDelegate {
         repeatTimer?.invalidate()
         repeatTimer = nil
         repeatingKey = nil
+        shortcutRepeatKeysym = nil
     }
 
     private func refreshKeyAppearance() {
         let mods = activeModifiers
         let shiftOn = mods.contains(LaptopKeyboardLayout.shiftSym)
+        for (btn, item) in shortcutButtons {
+            if case .modifier(let sym) = item.kind {
+                btn.backgroundColor = mods.contains(sym) ? .systemBlue : UIColor(white: 0.155, alpha: 1)
+            } else if case .showKeyboard = item.kind {
+                btn.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.35)
+            } else {
+                btn.backgroundColor = UIColor(white: 0.2, alpha: 1)
+            }
+        }
         for (btn, key) in keyButtons {
             if key.isModifier {
                 let on = mods.contains(key.keysym)
