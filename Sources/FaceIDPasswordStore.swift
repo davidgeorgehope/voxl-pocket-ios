@@ -2,10 +2,10 @@ import Foundation
 import LocalAuthentication
 import Security
 
-/// Fill Password protocol (\`fp,<base64-utf8>\`): the host types the password and never
+/// Fill Password protocol (`fp,<base64-utf8>`): the host types the password and never
 /// presses Return; line breaks are removed here too, before it is sent.
 enum FillPasswordProtocol {
-    /// The password without \`\r\`/\`\n\`.
+    /// The password without `\r`/`\n`.
     static func stripLineBreaks(_ password: String) -> String {
         String(password.unicodeScalars.filter { $0 != "\r" && $0 != "\n" }.map(Character.init))
     }
@@ -24,7 +24,7 @@ enum FillPasswordProtocol {
 }
 
 /// Per-host Mac login passwords in the iOS Keychain, readable only after Face ID /
-/// Touch ID with the currently enrolled biometrics (\`.biometryCurrentSet\`). Never in
+/// Touch ID with the currently enrolled biometrics (`.biometryCurrentSet`). Never in
 /// UserDefaults or plaintext. A separate non-secret flag records *whether* a password
 /// is saved, so the UI can ask without popping Face ID.
 enum FaceIDPasswordStore {
@@ -50,12 +50,12 @@ enum FaceIDPasswordStore {
          kSecAttrAccount as String: host]
     }
 
-    /// Whether a Mac password is saved for \`host\`. Never shows Face ID.
+    /// Whether a Mac password is saved for `host`. Never shows Face ID.
     static func hasPassword(for host: String) -> Bool {
         UserDefaults.standard.bool(forKey: flagPrefix + host)
     }
 
-    /// Saves (or replaces) the Mac password for \`host\`, gated by the current biometrics.
+    /// Saves (or replaces) the Mac password for `host`, gated by the current biometrics.
     static func save(_ password: String, for host: String) throws {
         var err: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
@@ -74,7 +74,7 @@ enum FaceIDPasswordStore {
         UserDefaults.standard.set(true, forKey: flagPrefix + host)
     }
 
-    /// Reads the saved password after Face ID. \`done\` runs on the main queue.
+    /// Reads the saved password after Face ID. `done` runs on the main queue.
     static func read(for host: String, reason: String, done: @escaping (Result<String, Error>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let ctx = LAContext()
