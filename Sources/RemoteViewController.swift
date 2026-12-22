@@ -15,6 +15,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private let densityButton = UIButton(type: .system)
     private let shortcutButton = UIButton(type: .system)
     private let audioButton = UIButton(type: .system)
+    private var audioAvailable = false
     /// Host cursor: the host draws its own cursor into the video ("hc,1"), for a mouse or
     /// trackpad paired with the PC itself. Shown only when the host offers it.
     private let hostCursorButton = UIButton(type: .system)
@@ -142,6 +143,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         updateShortcutMenu()
         audioButton.addTarget(self, action: #selector(toggleAudio), for: .touchUpInside)
         styleChrome(audioButton)
+        audioButton.isHidden = true
         updateAudioButton()
         hostCursorButton.addTarget(self, action: #selector(toggleHostCursor), for: .touchUpInside)
         styleChrome(hostCursorButton)
@@ -490,12 +492,23 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     }
 
     private func updateAudioButton() {
-        let on = session.audioOn
+        let on = audioAvailable && session.audioOn
         audioButton.setImage(UIImage(systemName: on ? "speaker.wave.2.fill" : "speaker.slash.fill"), for: .normal)
+        audioButton.backgroundColor = on ? UIColor.systemBlue.withAlphaComponent(0.85) : UIColor(white: 0, alpha: 0.45)
         audioButton.accessibilityLabel = on ? "Mute Mac audio" : "Play Mac audio"
     }
 
-    @objc private func toggleAudio() { session.audioOn.toggle(); updateAudioButton() }
+    func sessionAudioCapability(available: Bool, codec: String, rate: Int, channels: Int) {
+        audioAvailable = available
+        audioButton.isHidden = !available
+        updateAudioButton()
+    }
+
+    @objc private func toggleAudio() {
+        guard audioAvailable else { return }
+        session.setAudioEnabled(!session.audioOn)
+        updateAudioButton()
+    }
 
     /// Lit while the host draws its own cursor into the video; our cursor is then
     /// transparent (the host sends a blank one), so only the PC's shows.

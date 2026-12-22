@@ -152,6 +152,8 @@ protocol SessionDelegate: AnyObject {
     func sessionWindowCapability(available: Bool, ax: Bool)
     /// The host accepts Fill Password (`fp,<base64>`, hello.fillPassword): macOS, not read-only.
     func sessionFillPassword(available: Bool)
+    /// The host supports Mac -> iPhone system audio (`hello.audio`).
+    func sessionAudioCapability(available: Bool, codec: String, rate: Int, channels: Int)
     /// Shareable windows list returned by `wl`.
     func sessionWindowsList(_ windows: [RemoteWindow], ax: Bool)
     /// Active single-app window stream update (`{"t":"win"}`), with rebuilt stripe(s) when active.
@@ -172,14 +174,22 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
     /// Codec the host confirmed for this connection.
     private(set) var codec = "h264"
     let audio = AudioPlayer()
-    /// Desktop audio on (persisted; on by default).
+    /// True when the connected host advertised `hello.audio = true`.
+    private(set) var audioAvailable = false
+    /// Desktop audio on (persisted; muted/off by default so it never blasts unexpectedly).
     var audioOn: Bool {
-        get { !UserDefaults.standard.bool(forKey: "audioMuted") }
-        set {
-            UserDefaults.standard.set(!newValue, forKey: "audioMuted")
-            send(newValue ? "au,1" : "au,0")
-            if newValue { audio.start() } else { audio.stop() }
+        get { UserDefaults.standard.bool(forKey: "audioEnabled") }
+        set { setAudioEnabled(newValue) }
+    }
+
+    func setAudioEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "audioEnabled")
+        guard audioAvailable else {
+            audio.stop()
+            return
         }
+        send(SystemAudioProtocol.subscriptionMessage(enabled: enabled))
+        if enabled { audio.start() } else { audio.stop() }
     }
     private var reportedDisplay = false
     private var pings = 0, framesIn = 0, keysIn = 0
@@ -313,12 +323,14 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
     private func dropped(retry: Bool) {
         task = nil
         connected = false
+        audioAvailable = false
         audio.stop()
         reportedDisplay = false
         pending.removeAll()
         stripes.forEach { $0.reset() }
         delegate?.sessionWindowCapability(available: false, ax: false)
         delegate?.sessionFillPassword(available: false)
+        delegate?.sessionAudioCapability(available: false, codec: SystemAudioProtocol.defaultCodec, rate: SystemAudioProtocol.defaultRate, channels: SystemAudioProtocol.defaultChannels)
         guard retry, !stopped else { return }
         delegate?.sessionState("Reconnecting…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -334,8 +346,6 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
         send("cd," + DecoderCheck.preferred.joined(separator: ","))
         send("cl,decoder check: " + DecoderCheck.result.detail)
         send("v,1")
-        send(audioOn ? "au,1" : "au,0")
-        if audioOn { audio.start() }
     }
 
     func urlSession(_ s: URLSession, webSocketTask t: URLSessionWebSocketTask, didCloseWith code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
@@ -362,6 +372,16 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
             delegate?.sessionHostCursor(available: j["hostCursor"] is Bool, on: j["hostCursor"] as? Bool ?? false)
             delegate?.sessionWindowCapability(available: j["windows"] as? Bool ?? false, ax: j["ax"] as? Bool ?? false)
             delegate?.sessionFillPassword(available: j["fillPassword"] as? Bool ?? false)
+            let audioCap = SystemAudioProtocol.parseHello(j)
+            audioAvailable = audioCap.available
+            audio.configure(codec: audioCap.codec, rate: audioCap.rate, channels: audioCap.channels)
+            delegate?.sessionAudioCapability(available: audioCap.available, codec: audioCap.codec, rate: audioCap.rate, channels: audioCap.channels)
+            if audioCap.available && audioOn {
+                send(SystemAudioProtocol.subscriptionMessage(enabled: true))
+                audio.start()
+            } else {
+                audio.stop()
+            }
             sendPasteboard() // anything copied on the iPad while disconnected
         case "hostCursor":
             delegate?.sessionHostCursor(available: true, on: j["on"] as? Bool ?? false)
@@ -423,8 +443,8 @@ final class Session: NSObject, URLSessionWebSocketDelegate {
             // A frame is acked once every stripe part arrived, decoded or not (same as the web worker).
             let left = (pending[frame] ?? parts) - 1
             if left <= 0 { pending[frame] = nil; send("a,\(frame)") } else { pending[frame] = left }
-        } else if kind == 0x02, d.count > 1 {
-            audio.enqueue(d.dropFirst())
+        } else if let audioPayload = SystemAudioProtocol.extractPayload(from: d) {
+            audio.enqueue(audioPayload)
         } else if kind == 0x04, d.count > 1, let img = UIImage(data: d.dropFirst()) {
             // Image copied on the host.
             UIPasteboard.general.image = img
