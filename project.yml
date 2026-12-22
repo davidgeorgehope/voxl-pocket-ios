@@ -40,6 +40,8 @@ targets:
           NSAllowsLocalNetworking: true
         NSFaceIDUsageDescription: Voxl Pocket uses Face ID to unlock the saved Mac password before filling it on the Mac.
         NSLocalNetworkUsageDescription: Voxl Pocket connects to computers on your local network that run the voxl server.
+        NSMicrophoneUsageDescription: Voxl Pocket uses the microphone for dictation and live microphone forwarding to your Mac.
+        NSSpeechRecognitionUsageDescription: Voxl Pocket uses on-device speech recognition to dictate text into your Mac.
         UILaunchScreen: {}
         UIRequiresFullScreen: false
         UIApplicationSupportsIndirectInputEvents: true
