@@ -2,7 +2,7 @@ import GameController
 import UIKit
 
 /// Full-screen remote desktop: video, cursor, touch/pointer/keyboard input.
-final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, ExternalDisplayDelegate, LaptopDeckDelegate {
+final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, ExternalDisplayDelegate, LaptopDeckDelegate, WindowPickerDelegate {
     private let session: Session
     private let desk = UIView()            // bounds = desktop pixels, scaled by transform
     private let cursorLayer = CALayer()
@@ -19,6 +19,11 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     /// trackpad paired with the PC itself. Shown only when the host offers it.
     private let hostCursorButton = UIButton(type: .system)
     private var hostCursorOn = false
+    /// Single-app window mode (--window-mode): shown only when the host advertises hello.windows.
+    private let windowButton = UIButton(type: .system)
+    private var windowMode = WindowModeState()
+    private var remoteWindows: [RemoteWindow] = []
+    private weak var windowPicker: WindowPickerViewController?
     private let laptopButton = UIButton(type: .system)
     private let foldObserver = FoldObserver()
     private let laptopDeck = LaptopDeckView()
@@ -137,6 +142,10 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         styleChrome(hostCursorButton)
         hostCursorButton.isHidden = true
         updateHostCursorButton()
+        windowButton.addTarget(self, action: #selector(openWindowPicker), for: .touchUpInside)
+        styleChrome(windowButton)
+        windowButton.isHidden = true
+        updateWindowButton()
         laptopButton.showsMenuAsPrimaryAction = true
         styleChrome(laptopButton)
         updateLaptopMenu()
@@ -145,9 +154,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         laptopDeck.isHidden = true
         view.addSubview(laptopDeck)
 
-        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, densityButton, shortcutButton, audioButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
+        let stack = UIStackView(arrangedSubviews: [backButton, displayButton, windowButton, densityButton, shortcutButton, audioButton, hostCursorButton, laptopButton, kbButton, scrollButton, modeButton])
         chromeStack = stack
-        sidebarButtons = [(displayButton, "Display"), (densityButton, "Text size"), (shortcutButton, "Command key"),
+        sidebarButtons = [(displayButton, "Display"), (windowButton, "Window"), (densityButton, "Text size"), (shortcutButton, "Command key"),
                           (audioButton, "Audio"), (hostCursorButton, "PC cursor"), (laptopButton, "Laptop mode"), (kbButton, "Keyboard"), (scrollButton, "Scrolling"), (modeButton, "Pointer mode")]
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -503,6 +512,105 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         updateHostCursorButton()
     }
 
+    // MARK: single-app window mode
+
+    private func updateWindowButton() {
+        windowButton.setImage(UIImage(systemName: windowMode.active ? "macwindow.badge.plus" : "macwindow"), for: .normal)
+        windowButton.tintColor = windowMode.active ? .systemBlue : .white
+        windowButton.accessibilityLabel = "Window"
+        windowButton.accessibilityValue = windowMode.active
+            ? (windowMode.follow ? "Follow active window" : (windowMode.app.isEmpty ? windowMode.title : windowMode.app))
+            : "Full desktop"
+    }
+
+    @objc private func openWindowPicker() {
+        guard windowMode.available else { return }
+        session.send(WindowModeProtocol.commandList())
+        let picker = WindowPickerViewController(state: windowMode, windows: remoteWindows)
+        picker.delegate = self
+        windowPicker = picker
+        let nav = UINavigationController(rootViewController: picker)
+        nav.modalPresentationStyle = .pageSheet
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersGrabberVisible = true
+        }
+        present(nav, animated: true)
+    }
+
+    private func currentWindowResizeTarget() -> (Int, Int) {
+        let wPt = Double(deskHost.bounds.width)
+        let hPt = Double(splitTopMode ? splitTopHeight : deskHost.bounds.height)
+        return WindowModeProtocol.targetViewportSize(widthPoints: wPt, heightPoints: hPt, scale: Double(hostScale))
+    }
+
+    private func sendWindowAutoResizeIfNeeded() {
+        guard windowMode.available, windowMode.autoResize, windowMode.axTrusted else { return }
+        let (tw, th) = currentWindowResizeTarget()
+        session.send(WindowModeProtocol.commandResize(on: true, width: tw, height: th))
+    }
+
+    func sessionWindowCapability(available: Bool, ax: Bool) {
+        if !available {
+            windowMode.resetForDisconnect()
+            remoteWindows = []
+        } else {
+            windowMode.available = true
+            windowMode.axTrusted = ax
+        }
+        windowButton.isHidden = !windowMode.available
+        updateWindowButton()
+        windowPicker?.update(state: windowMode, windows: remoteWindows)
+    }
+
+    func sessionWindowsList(_ windows: [RemoteWindow], ax: Bool) {
+        windowMode.axTrusted = ax
+        remoteWindows = windows
+        windowPicker?.update(state: windowMode, windows: remoteWindows)
+    }
+
+    func sessionWindowMode(_ json: [String: Any], stripes: [Stripe]?) {
+        windowMode = WindowModeProtocol.parseWinState(json, current: windowMode)
+        updateWindowButton()
+        windowPicker?.update(state: windowMode, windows: remoteWindows)
+        guard windowMode.active, let stripes, windowMode.width > 0, windowMode.height > 0 else { return }
+        W = CGFloat(windowMode.width)
+        H = CGFloat(windowMode.height)
+        for s in stripes { desk.layer.insertSublayer(s.layer, below: cursorLayer) }
+        zoom = 1
+        offset = .zero
+        lastMove = ""
+        cursor = CGPoint(x: min(cursor.x, max(0, W - 1)), y: min(cursor.y, max(0, H - 1)))
+        attachDesk()
+        layoutDesk()
+        placeCursor()
+    }
+
+    func windowPickerDidRequestRefresh() {
+        session.send(WindowModeProtocol.commandList())
+    }
+
+    func windowPickerDidSelectFollow() {
+        sendWindowAutoResizeIfNeeded()
+        session.send(WindowModeProtocol.commandFollow())
+    }
+
+    func windowPickerDidSelectWindow(_ id: Int) {
+        sendWindowAutoResizeIfNeeded()
+        session.send(WindowModeProtocol.commandPin(id))
+    }
+
+    func windowPickerDidSelectFullDesktop() {
+        session.send(WindowModeProtocol.commandExit())
+    }
+
+    func windowPickerDidToggleAutoResize(_ on: Bool) {
+        windowMode.autoResize = on
+        let (tw, th) = currentWindowResizeTarget()
+        session.send(WindowModeProtocol.commandResize(on: on, width: tw, height: th))
+        windowPicker?.update(state: windowMode, windows: remoteWindows)
+    }
+
     private func updateLaptopMenu() {
         let pref = LaptopMode.preference
         laptopButton.setImage(UIImage(systemName: "laptopcomputer"), for: .normal)
@@ -535,6 +643,8 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
         self.hostOS = os
         updateShortcutMenu()
         laptopDeck.updateHostOS(windowsStyle: cmdAsCtrl)
+        windowMode.resetForDesktop()
+        updateWindowButton()
         if ownSize[display] == nil { ownSize[display] = "\(width),\(height)" } // first hello: before we resized it
         W = CGFloat(width); H = CGFloat(height)
         for s in stripes { desk.layer.insertSublayer(s.layer, below: cursorLayer) }
@@ -666,6 +776,9 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
             // When the host supports resize it has been reshaped to this area, so this fills it.
             return min(b.width / W, max(1, splitTopHeight) / H)
         }
+        if windowMode.active {
+            return min(b.width / W, b.height / H)
+        }
         if DuoLayout.fillsArea(windowSize: DuoLayout.windowSize(of: view)), !ExternalDisplay.isActive {
             return max(b.width / W, b.height / H)
         }
@@ -735,7 +848,7 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     private var kbShapeTimer: Timer?
     private var kbPortraitLast = false
 
-    private var canResizeHost: Bool { resizeScale != nil && !(vdAvailable && useVirtual) && !ExternalDisplay.isActive }
+    private var canResizeHost: Bool { resizeScale != nil && !(vdAvailable && useVirtual) && !ExternalDisplay.isActive && !windowMode.active }
 
     private func updateKeyboardShape() {
         let on = splitTopMode
@@ -861,12 +974,16 @@ final class RemoteViewController: UIViewController, SessionDelegate, UIGestureRe
     }
 
     private func scheduleResize() {
-        guard resizeScale != nil || vdAvailable else { return }
+        guard resizeScale != nil || vdAvailable || (windowMode.active && windowMode.autoResize) else { return }
         resizeTimer?.invalidate()
         resizeTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in self?.sendResize() }
     }
 
     private func sendResize() {
+        if windowMode.active {
+            sendWindowAutoResizeIfNeeded()
+            return
+        }
         if kbShapeActive {
             if let want = kbShapeWant, want != lastSz, session.send("sz,\(want)") { lastSz = want }
             return
